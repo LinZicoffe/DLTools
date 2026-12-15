@@ -72,6 +72,29 @@ public class DownloadUrlGuardTests
         DownloadUrlGuard.EnsureManifestUrl("https://8.8.8.8/manifest.json");
     }
 
+    [Fact]
+    public void EnsureManifestUrl_AcceptsBenchmarkRangeUsedByFakeIpProxies()
+    {
+        // fake-IP 代理把域名解析到 198.18/15；镜像链路（含重定向跳）须放行，否则 GitHub 附件 302 后被拒
+        DownloadUrlGuard.EnsureManifestUrl("https://198.18.0.1/manifest.json");
+        DownloadUrlGuard.EnsureManifestUrl("https://198.19.255.254/manifest.json");
+        Assert.Throws<ArgumentException>(() => DownloadUrlGuard.EnsureManifestUrl("https://192.0.2.1/manifest.json")); // 其他保留段仍拒
+    }
+
+    [Theory]
+    [InlineData("https://127\u30020\u30020\u30021/manifest.json")]   // U+3002 全角句号环回
+    [InlineData("https://127\uFF0E0\uFF0E0\uFF0E1/manifest.json")]   // U+FF0E
+    [InlineData("https://10\u30020\u30020\u30021/manifest.json")]    // 全角句号私网
+    [InlineData("https://localhost\u3002/manifest.json")]            // 全角句号 localhost
+    [InlineData("https://localhost./manifest.json")]                 // 尾点域名
+    [InlineData("https://LOCALHOST./manifest.json")]
+    [InlineData("https://127.0.0.1./manifest.json")]                 // 尾点环回
+    [InlineData("https://10.0.0.1./manifest.json")]                  // 尾点私网
+    public void EnsureManifestUrl_RejectsUnicodeVariantAndTrailingDotHosts(string url)
+    {
+        Assert.Throws<ArgumentException>(() => DownloadUrlGuard.EnsureManifestUrl(url));
+    }
+
     [Theory]
     [InlineData("192.168.1.5", false)]
     [InlineData("10.0.0.1", false)]

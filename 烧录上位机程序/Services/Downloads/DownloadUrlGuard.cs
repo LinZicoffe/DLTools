@@ -26,13 +26,25 @@ public static class DownloadUrlGuard
         var uri = new Uri(url!.Trim());
         if (uri.Scheme != Uri.UriSchemeHttps)
             throw new ArgumentException($"镜像清单地址必须使用 https：{uri.Scheme}://");
-        if (uri.HostNameType == UriHostNameType.Dns && uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase))
+        // 按 IdnHost 判定并剥尾点/括号/scope：SocketsHttpHandler 以 IdnHost 建连，
+        // Unicode 变体分隔符（U+3002/U+FF0E/U+FF61）在 Host 中保留原样、在 IdnHost 中规范化为 "."
+        var host = uri.IdnHost.TrimEnd('.').Trim('[', ']').Split('%')[0];
+        if (host.Equals("localhost", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("镜像清单地址不允许指向 localhost。");
-        foreach (var address in ResolveHostAddresses(uri.Host))
+        foreach (var address in ResolveHostAddresses(host))
         {
-            if (!IsPublicAddress(address))
+            // 198.18/15 基准测试段放行：fake-IP 代理环境（Clash TUN 等）把所有域名解析到该段由代理转发，按内网拒会误清空全部节点
+            if (!IsPublicAddress(address) && !IsBenchmarkRange(address))
                 throw new ArgumentException($"镜像清单地址解析到内网/保留地址 {address}，仅允许公网节点。");
         }
+    }
+
+    /// <summary>RFC 2544 基准测试段 198.18.0.0/15：正常网络不会路由到内网服务，fake-IP 代理用它回包。</summary>
+    public static bool IsBenchmarkRange(IPAddress address)
+    {
+        if (address.AddressFamily != AddressFamily.InterNetwork) return false;
+        var bytes = address.GetAddressBytes();
+        return bytes[0] == 198 && bytes[1] is 18 or 19;
     }
 
     /// <summary>对镜像节点清单逐个校验；返回通过校验的地址（保持原顺序）。</summary>
@@ -52,7 +64,9 @@ public static class DownloadUrlGuard
         // DNS 名称需解析后判定；IP 字面量直接返回。解析失败不拦截（交给传输层报错）。
         if (IPAddress.TryParse(host, out var literal)) return [literal];
         try { return Dns.GetHostAddresses(host); }
-        catch (SocketException) { return [];
+        catch (Exception error) when (error is SocketException or ArgumentException)
+        {
+            return [];
         }
     }
 

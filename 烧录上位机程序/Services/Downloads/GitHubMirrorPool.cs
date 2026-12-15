@@ -80,7 +80,8 @@ public sealed class GitHubMirrorPool
     public static string BuildProxyUrl(string mirror, string githubUrl) =>
         mirror.Length == 0 ? githubUrl : $"{mirror.TrimEnd('/')}/{githubUrl}";
 
-    /// <summary>兜底节点在前、在线节点在后合并去重。在线拉取全部失败时仅返回兜底列表。</summary>
+    /// <summary>在线节点在前、内置兜底在后合并去重（MirrorHub 维护的是当前活跃节点；兜底是历史可用节点，
+    /// 排后保证在线节点能进入测速候选）。在线拉取全部失败时仅返回兜底列表。</summary>
     public async Task<IReadOnlyList<string>> LoadAsync(bool forceRefresh = false,
         CancellationToken cancellationToken = default)
     {
@@ -93,7 +94,7 @@ public sealed class GitHubMirrorPool
 
         var merged = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var item in FallbackMirrors.Concat(remote))
+        foreach (var item in remote.Concat(FallbackMirrors))
         {
             var clean = item.Trim().TrimEnd('/');
             if (clean.Length > 0 && IsAcceptableNode(clean) && seen.Add(clean)) merged.Add(clean);

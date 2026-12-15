@@ -40,17 +40,19 @@ public class GitHubMirrorPoolTests : IDisposable
     }
 
     [Fact]
-    public async Task Load_HubNodes_MergedAfterFallbackAndDeduped()
+    public async Task Load_HubNodes_OnlineFirstThenFallbackAndDeduped()
     {
         var pool = CreatePool(_ => Json(HubJson));
         var mirrors = await pool.LoadAsync();
 
-        Assert.Equal(GitHubMirrorPool.FallbackMirrors[0], mirrors[0]); // 兜底在前
-        Assert.Contains("https://new.example.com", mirrors);           // 尾斜杠已剥
-        Assert.Contains("https://domain-only.example.com", mirrors);   // domain 补 https
-        Assert.DoesNotContain("http://insecure.example.com", mirrors); // 仅 https
+        Assert.Equal("https://new.example.com", mirrors[0]);                  // 在线节点在前
+        Assert.Contains("https://domain-only.example.com", mirrors);          // domain 补 https
+        Assert.DoesNotContain("http://insecure.example.com", mirrors);        // 仅 https
         Assert.DoesNotContain("https://wrong-category.example.com", mirrors);
-        Assert.DoesNotContain("https://archive-only.example.com", mirrors); // 无 release/clone 能力
+        Assert.DoesNotContain("https://archive-only.example.com", mirrors);   // 无 release/clone 能力
+        var onlineIndex = Enumerable.Range(0, mirrors.Count).First(i => mirrors[i] == "https://domain-only.example.com");
+        var fallbackIndex = Enumerable.Range(0, mirrors.Count).First(i => mirrors[i] == GitHubMirrorPool.FallbackMirrors[0]);
+        Assert.True(onlineIndex < fallbackIndex);                                  // 全部在线节点排在兜底之前
         Assert.Equal(mirrors.Count, mirrors.Distinct(StringComparer.OrdinalIgnoreCase).Count());
         Assert.True(File.Exists(CachePath));
     }
