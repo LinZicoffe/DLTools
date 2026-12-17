@@ -186,6 +186,17 @@ public partial class DownloadViewModel : ObservableObject
             return;
         }
 
+        // 套了第三方代理前缀的 GitHub 链接：即便关闭加速按原样下载，请求也先到该代理，内含凭据同样会泄露
+        try
+        {
+            GitHubAccelService.EnsureNoProxiedCredentials(url);
+        }
+        catch (ArgumentException error)
+        {
+            StatusText = error.Message;
+            return;
+        }
+
         var destination = DestinationDirectory.Trim();
         try
         {

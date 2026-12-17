@@ -168,6 +168,68 @@ public class GitHubUrlParserTests
         Assert.Equal("tool.bin", link.FileName);
     }
 
+    [Fact]
+    public void Parse_ReleaseDownloadWithoutFileName_QueriesThatTagInsteadOfLatest()
+    {
+        var link = GitHubUrlParser.Parse("https://github.com/owner/repo/releases/download/v1.2.3");
+        Assert.Equal(GitHubLinkKind.ReleasePage, link.Kind);
+        Assert.Equal("v1.2.3", link.Tag); // 空 tag 会请求 /releases/latest，把用户指定的版本换成最新版
+    }
+
+    [Fact]
+    public void Parse_LatestDownloadLink_IsDirectFileForThatAsset()
+    {
+        var link = GitHubUrlParser.Parse("https://github.com/owner/repo/releases/latest/download/tool-win.zip");
+        Assert.Equal(GitHubLinkKind.DirectFile, link.Kind); // 不能按 Release 页优选成别的附件
+        Assert.Equal("https://github.com/owner/repo/releases/latest/download/tool-win.zip", link.Url);
+        Assert.Equal("tool-win.zip", link.FileName);
+    }
+
+    [Fact]
+    public void Parse_GitHubRawRedirectPath_ConvertsToRawUrl()
+    {
+        var link = GitHubUrlParser.Parse("https://github.com/owner/repo/raw/main/bin/fw.hex");
+        Assert.Equal(GitHubLinkKind.DirectFile, link.Kind);
+        Assert.Equal("https://raw.githubusercontent.com/owner/repo/main/bin/fw.hex", link.Url);
+        Assert.Equal("fw.hex", link.FileName);
+    }
+
+    [Theory]
+    [InlineData("https://github.com/owner/repo/issues/42")]
+    [InlineData("https://github.com/owner/repo/pull/7")]
+    [InlineData("https://github.com/owner/repo/actions")]
+    [InlineData("https://github.com/owner/repo/wiki/Home")]
+    [InlineData("https://github.com/owner/repo/tree")]
+    [InlineData("https://github.com/owner/repo/releases/download")]
+    [InlineData("https://github.com/owner/repo/releases/tag")]
+    [InlineData("https://github.com/owner/repo/releases/latest/foo")]
+    [InlineData("https://github.com/owner/repo/releases/edit/v1")]
+    [InlineData("https://github.com/owner/repo/tags")]
+    [InlineData("https://github.com/owner/repo/zipball/main")]
+    public void Parse_NonDownloadGitHubPages_AreUnsupportedNotLatestRelease(string url)
+    {
+        var link = GitHubUrlParser.Parse(url);
+        Assert.Equal(GitHubLinkKind.Unsupported, link.Kind);
+        Assert.True(link.IsGitHub);
+    }
+
+    [Fact]
+    public void Parse_NestedProxyWithEmbeddedCredentials_IsStrippedSoCredentialsAreVisible()
+    {
+        var cleaned = GitHubUrlParser.CleanInputUrl(
+            "https://ghproxy.net/https://user:ghp_SECRET@github.com/owner/repo/releases/download/v1/a.zip", out var proxyWrapped);
+        Assert.True(proxyWrapped);
+        Assert.Equal("https://user:ghp_SECRET@github.com/owner/repo/releases/download/v1/a.zip", cleaned);
+        Assert.True(GitHubUrlParser.Parse(cleaned).IsGitHub);
+    }
+
+    [Fact]
+    public void CleanInputUrl_PlainLink_IsNotProxyWrapped()
+    {
+        GitHubUrlParser.CleanInputUrl("https://github.com/owner/repo/releases/download/v1/a.zip", out var proxyWrapped);
+        Assert.False(proxyWrapped);
+    }
+
     [Theory]
     [InlineData("", GitHubLinkKind.Empty)]
     [InlineData("ftp://example.com/file.bin", GitHubLinkKind.Invalid)]

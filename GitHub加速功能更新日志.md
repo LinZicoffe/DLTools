@@ -23,6 +23,9 @@
 | R1 | 最终综合审查建议返工：文件名 URL 解码（含空格/非 ASCII 的附件不再落盘为 %20 且不丢校验值）；源码 zip 分支名校验（拒绝路径穿越与查询/片段字符并复核路径前缀）；SHA256SUMS 抓取改用通过准入与公网校验的节点；http 的 GitHub 链接不走加速 | Services/Downloads/GitHubUrlParser.cs（SanitizeFileName、Parse）、GitHubAccelService.cs（BuildSourceZipUrl、FetchChecksumFileAsync）；tests/DLTools.Tests/GitHubUrlParserTests.cs、GitHubAccelServiceTests.cs | 已完成 |
 | R2 | 下载页滚动回归修复（用户测试发现）：展开"从镜像清单导入"或"下载设置"后页面无法向下滚动。根因是下载页从未有滚动容器（BasePage 只是 Page，其他页面均有 ScrollViewer），新增的 GitHub 开关与提示让原本临界的高度更易溢出。表单区（新建下载 + 两个折叠区）包进 ScrollViewer，最大高度经 FormAreaMaxHeightConverter 按页面可用高度（DownloadPage.ViewportHeight，跟踪承载页面的 Frame）扣除标题与底部提示的实际高度、任务列表最小高度与边距后得出：折叠态完整显示不滚动，展开后或底部状态文字变长时在区域内滚动；标题/下载任务列表/底部提示保持固定。UI 冒烟覆盖折叠态、长底部与展开态（1280×800 与 1000×700），截图测试基座改为共用常驻 STA 线程 | Pages/DownloadPage.xaml、DownloadPage.xaml.cs、Controls/FormAreaMaxHeightConverter.cs；tests/DLTools.Tests/DownloadPageScreenshotTests.cs、FormAreaMaxHeightConverterTests.cs；docs/images/download-form-collapsed-1280.png、download-long-status-*.png、download-expanders-*.png | 已完成 |
 | R3 | MIT 许可随发布产物附带（"其他"16 闭环）：THIRD-PARTY-NOTICES.md 声明为主程序的内容文件，复制到构建与发布输出（普通与单文件发布均在 exe 旁），只要安装包打包整个发布目录即附带；补回归用例防配置被删（增量构建不清旧文件，需干净构建才报错） | 烧录上位机程序/DL小工具.csproj；tests/DLTools.Tests/ThirdPartyNoticesTests.cs；README.md | 已完成 |
+| R4 | 全项目审查（2026-12-17）下载组返工一：链接误解析与凭据外泄。releases/download/{tag} 少文件名时按该 tag 查询；/releases/latest/download/{文件} 按直链下载指定文件；github.com/{o}/{r}/raw/... 转 raw 直链；issues/pull/tags/branches 等非下载页在加速路径明确拒绝而不是落到最新 Release（关闭加速时按普通链接原样下载该页面）；嵌套代理剥离覆盖 user:pass@；下载页对套代理前缀的链接无论加速开关都做特征扫描（逐级解码、反斜杠规整，出现 "@GitHub 域名" 或凭据类查询键即拒绝），覆盖单斜杠协议、多级代理、编码分隔符、双重编码；凭据查询名补 authorization/auth/jwt/bearer/credential(s)/apikey，键名按驼峰、-_. 拆段、解码后匹配，token/secret/password/signature 后缀兜底 | Services/Downloads/GitHubUrlParser.cs、GitHubAccelService.cs（EnsureNoCredentials、PlanAsync）；ViewModels/DownloadViewModel.cs；tests/DLTools.Tests/GitHubUrlParserTests.cs、GitHubAccelServiceTests.cs、DownloadViewModelTests.cs | 已完成 |
+| R5 | 下载组返工二：校验值来源与尺寸。asset.digest 与 SHA256SUMS 仅在官方直连取得时作为校验值（代理供给的不再显示"将校验 SHA-256"）；尺寸表决剔除不报大小的节点（全部未报时才保留）；DownloadOptions 新增 ExpectedTotalBytes，GitHub 计划填入资产大小，引擎对探测大小不符的候选 failover、单流无 Content-Length 时按期望大小对账 | Services/Downloads/GitHubMirrorPool.cs、GitHubAccelService.cs、DownloadEngine.cs；Models/Downloads/DownloadModels.cs；tests | 未开始 |
+| R6 | 下载组返工三：续传核对已落盘字节。续传前 .dltmp 长度须等于总长，并对已完成区间首尾回读抽查比对，不一致作废重下 | Services/Downloads/DownloadEngine.cs；tests/DLTools.Tests/DownloadEngineTests.cs | 未开始 |
 
 ## 已知风险
 
@@ -76,10 +79,29 @@
 18. R1 审查通过后的建议（非阻塞，未实施）：为"私网节点不收 SHA256SUMS 请求"补专属用例（现有校验文件用例传空节点列表，未触达该路径，Reviewer 实测行为正确）；http 链接用例补 Kind 与 FileName 断言；BuildSourceZipUrl 补 "..%2F..%2Fother" 用例，并修正 /tree/ 含编码斜杠的分支被拒时的文案（GitHub 不产出此类链接）；分支名追加控制字符拒绝（"main\nx" 现可通过，最终 404 无危害）；SanitizeFileName 词干加 TrimEnd(' ')（"CON%20.txt" 解码为 "CON .txt" 未命中保留设备名，目前靠引擎的文件名兜底落盘为 "_CON .txt"）。风险 11/16 的最坏耗时未计入校验文件抓取前的第二次 DNS 轮（最多再 10 秒）。
 19. R2 第 1 轮审查不通过后的修复（随 R2 提交，第 2 轮复审确认）：首版用 `*`:`2*` 行配比，默认窗口下折叠态表单区仅约 180 像素、新建下载卡片被截断（GitHub 开关与折叠区标题须滚动才可见）而空任务列表占约 370 像素——改为表单区按内容定高、最大高度经转换器随页面可用高度变化（预留 280、下限 240），任务列表行最小高度 160 → 120；UI 用例补折叠态"不出现滚动条且 GitHub 开关可见"断言、底部提示不越界断言与 try/finally；修正 using 同行与内层缩进；重跑覆盖的 GitHub 加速截图一并提交。
 20. R2 第 2 轮复审通过后采纳的修复（随 R2 提交，第 3 轮复审确认）：第 2 轮指出固定预留值在底部状态文字很长（5 行以上）时会把底部提示顶出窗口——改为 MultiBinding 按标题与底部提示的实际高度扣除；实现中发现可用高度不能取页面根（内容溢出时页面根会被排得比视口更高），而 `RelativeSource AncestorType=Frame` 在"页面实例由 ViewModel 缓存、后挂入 Frame"的场景下解析失败（子绑定状态 PathError），故由 DownloadPage 的 code-behind 在加载后沿视觉树找到 Frame 并暴露 ViewportHeight 依赖属性，绑定改用 ElementName；边距预留补上标题的 18 像素外边距与 6 像素边框裕量（共 48）；表单区下限由 240 降为 160，使最小窗口下长状态文字也不把底部顶出窗口；截图前等待 Expander 动画完成；转换器注释改为与实测一致；1000×700 折叠态补不越界断言。
+21. R4 审查记录（3 轮，第 3 轮通过）：第 1 轮阻塞为内层 http 的代理链接因解析器不认作 GitHub 而跳过凭据检查——改为不依赖 IsGitHub 的 EnsureNoProxiedCredentials；第 2 轮阻塞为该函数按结构解析可被绕过（查询里的 "://"、单斜杠协议、多级代理、密码含编码的 / ?、反斜杠）——改为对外层 PathAndQuery 逐级解码做特征扫描。另修正键名拆段 Split('-', '_', …) 误绑到 Split(char, int count, …) 重载导致 "_" 从未参与拆分的问题。第 3 轮通过后的非阻塞建议（未实施）：Tab/全角/IP 字面量等刻意混淆写法仍可绕过（非误粘贴场景，可选扫描 ghp_/github_pat_ 等令牌前缀兜底）；扫描对未套代理但查询里出现 GitHub 地址的普通链接也生效（如 ?email=noreply@github.com、?src=https://github.com/...&token=… 会被拒，罕见）；驼峰拆段后 keyId/cache-key/auth_type 在 GitHub 链接上被视为凭据；关闭加速时的 VM 正向用例与 gh-proxy ?q= 写法用例待补。
 
 ---
 
 ## 更新记录
+
+### 2026年12月17日（更新8）
+
+**更新内容**
+
+完成待办 R4：全项目审查下载组返工一——链接误解析与凭据外泄。
+
+- releases/download/{tag} 少文件名时按该 tag 查询；releases/latest/download/{文件} 按直链；/raw/ 路径转 raw 直链；issues/pull/tags 等非下载页在加速路径明确拒绝，不再落到最新 Release。
+- 下载页对套第三方代理前缀的链接无论加速开关均扫描内嵌账号与凭据查询键（逐级解码、反斜杠规整、多级代理），校验先于创建目标文件夹。
+- 凭据查询键补 authorization/auth/jwt/bearer/credential(s)/apikey，键名解码后按驼峰与 - _ . 拆段匹配并按后缀兜底；修正拆段重载误绑。
+
+**修改位置**
+
+烧录上位机程序/Services/Downloads/GitHubUrlParser.cs、GitHubAccelService.cs；烧录上位机程序/ViewModels/DownloadViewModel.cs；tests/DLTools.Tests/GitHubUrlParserTests.cs、GitHubAccelServiceTests.cs、DownloadViewModelTests.cs
+
+**对应待办**
+
+R4
 
 ### 2026年12月17日（更新7）
 

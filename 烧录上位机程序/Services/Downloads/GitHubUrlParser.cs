@@ -10,7 +10,9 @@ public enum GitHubLinkKind
     Invalid,
     DirectFile,
     ReleasePage,
-    Repo
+    Repo,
+    /// <summary>GitHub 站内但不是可下载对象的页面（issues、pull、actions 等）。</summary>
+    Unsupported
 }
 
 /// <summary>GitHub 链接识别结果。DirectFile 的 Url 已是可下载直链（blob 页面自动转 raw）；
@@ -30,8 +32,12 @@ public static partial class GitHubUrlParser
         "gist.githubusercontent.com"
     };
 
-    public static string CleanInputUrl(string raw)
+    public static string CleanInputUrl(string raw) => CleanInputUrl(raw, out _);
+
+    /// <summary>proxyStripped=true 表示输入套了第三方代理前缀（已剥离）：按原样下载时请求会先到该代理。</summary>
+    public static string CleanInputUrl(string raw, out bool proxyStripped)
     {
+        proxyStripped = false;
         var text = raw.Trim().Trim('"', '\'').Trim();
         if (text.Length == 0) return "";
 
@@ -50,7 +56,11 @@ public static partial class GitHubUrlParser
 
         // 剥离已套上的第三方代理前缀，如 https://ghproxy.net/https://github.com/...
         var nested = NestedProxyRegex().Match(url);
-        if (nested.Success) url = nested.Groups[1].Value;
+        if (nested.Success)
+        {
+            url = nested.Groups[1].Value;
+            proxyStripped = true;
+        }
         return url;
     }
 
@@ -80,14 +90,8 @@ public static partial class GitHubUrlParser
             var explicitGit = repoRaw.EndsWith(".git", StringComparison.OrdinalIgnoreCase);
             var repo = explicitGit ? repoRaw[..^4] : repoRaw;
 
-            // Release 附件直链：/owner/repo/releases/download/tag/filename
-            if (parts.Length >= 6
-                && parts[2].Equals("releases", StringComparison.OrdinalIgnoreCase)
-                && parts[3].Equals("download", StringComparison.OrdinalIgnoreCase))
-            {
-                return new GitHubLink(GitHubLinkKind.DirectFile, url, owner, repo, Tag: parts[4],
-                    FileName: SanitizeFileName(parts[^1]), IsGitHub: true);
-            }
+            if (parts.Length >= 3 && parts[2].Equals("releases", StringComparison.OrdinalIgnoreCase))
+                return ParseReleases(url, parts, owner, repo);
 
             // Archive 压缩包直链：/owner/repo/archive/...
             if (parts.Length >= 4 && parts[2].Equals("archive", StringComparison.OrdinalIgnoreCase))
@@ -96,8 +100,9 @@ public static partial class GitHubUrlParser
                     FileName: SanitizeFileName($"{repo}-{parts[^1]}"), IsGitHub: true);
             }
 
-            // blob 页面 → raw 直链
-            if (parts.Length >= 5 && parts[2].Equals("blob", StringComparison.OrdinalIgnoreCase))
+            // blob 页面与 github.com 上的 raw 跳转 → raw 直链
+            if (parts.Length >= 5 && (parts[2].Equals("blob", StringComparison.OrdinalIgnoreCase)
+                || parts[2].Equals("raw", StringComparison.OrdinalIgnoreCase)))
             {
                 var refAndPath = string.Join('/', parts[3..]);
                 var rawUrl = $"https://raw.githubusercontent.com/{owner}/{repo}/{refAndPath}";
@@ -105,19 +110,15 @@ public static partial class GitHubUrlParser
                     FileName: SanitizeFileName(parts[^1]), IsGitHub: true);
             }
 
-            // Release 页面：/owner/repo/releases [/latest | /tag/xxx]
-            if (parts.Length >= 3 && parts[2].Equals("releases", StringComparison.OrdinalIgnoreCase))
-            {
-                var tag = parts.Length >= 5 && parts[3].Equals("tag", StringComparison.OrdinalIgnoreCase)
-                    ? parts[4] : "";
-                return new GitHubLink(GitHubLinkKind.ReleasePage, url, owner, repo, Tag: tag, IsGitHub: true);
-            }
-
             // 仓库主页或分支页：/owner/repo [.git | /tree/branch]
-            var branch = parts.Length >= 4 && parts[2].Equals("tree", StringComparison.OrdinalIgnoreCase)
-                ? parts[3] : "";
-            return new GitHubLink(GitHubLinkKind.Repo, $"https://github.com/{owner}/{repo}",
-                owner, repo, Branch: branch, IsGitHub: true);
+            if (parts.Length == 2)
+                return new GitHubLink(GitHubLinkKind.Repo, $"https://github.com/{owner}/{repo}", owner, repo, IsGitHub: true);
+            if (parts.Length >= 4 && parts[2].Equals("tree", StringComparison.OrdinalIgnoreCase))
+                return new GitHubLink(GitHubLinkKind.Repo, $"https://github.com/{owner}/{repo}",
+                    owner, repo, Branch: parts[3], IsGitHub: true);
+
+            // issues / pull / actions / wiki 等站内页面不是下载对象：不能落到"仓库主页 → 最新 Release"
+            return new GitHubLink(GitHubLinkKind.Unsupported, url, owner, repo, IsGitHub: true);
         }
 
         if (uri.Scheme is "http" or "https")
@@ -127,6 +128,32 @@ public static partial class GitHubUrlParser
         }
 
         return new GitHubLink(GitHubLinkKind.Invalid, url);
+    }
+
+    /// <summary>/owner/repo/releases 下的各形态。只有明确的"最新"写法才允许解析成 latest：
+    /// 缺段或不认识的子路径若落到 latest，会把用户指定的版本或文件静默换成别的附件。</summary>
+    private static GitHubLink ParseReleases(string url, string[] parts, string owner, string repo)
+    {
+        var sub = parts.Length >= 4 ? parts[3].ToLowerInvariant() : "";
+        switch (sub)
+        {
+            case "":
+                return new GitHubLink(GitHubLinkKind.ReleasePage, url, owner, repo, IsGitHub: true);
+            case "download" when parts.Length >= 6:   // 附件直链：releases/download/{tag}/{file}
+                return new GitHubLink(GitHubLinkKind.DirectFile, url, owner, repo, Tag: parts[4],
+                    FileName: SanitizeFileName(parts[^1]), IsGitHub: true);
+            case "download" when parts.Length == 5:   // 少了文件名：按该 tag 解析，不回退 latest
+            case "tag" when parts.Length >= 5:
+                return new GitHubLink(GitHubLinkKind.ReleasePage, url, owner, repo, Tag: parts[4], IsGitHub: true);
+            case "latest" when parts.Length == 4:
+                return new GitHubLink(GitHubLinkKind.ReleasePage, url, owner, repo, IsGitHub: true);
+            case "latest" when parts.Length >= 6 && parts[4].Equals("download", StringComparison.OrdinalIgnoreCase):
+                // releases/latest/download/{file}：GitHub 跳转到最新版的同名附件，按用户指定的文件直链下载
+                return new GitHubLink(GitHubLinkKind.DirectFile, url, owner, repo,
+                    FileName: SanitizeFileName(parts[^1]), IsGitHub: true);
+            default:
+                return new GitHubLink(GitHubLinkKind.Unsupported, url, owner, repo, IsGitHub: true);
+        }
     }
 
     private static readonly HashSet<string> WindowsReservedNames = new(StringComparer.OrdinalIgnoreCase)
@@ -153,7 +180,7 @@ public static partial class GitHubUrlParser
     private static partial Regex OwnerRepoShorthandRegex();
 
     [GeneratedRegex(
-        @"https?://[^/]+/(https?://(?:github\.com|raw\.githubusercontent\.com|codeload\.github\.com|objects\.githubusercontent\.com|gist\.githubusercontent\.com)/.+)",
+        @"https?://[^/]+/(https?://(?:[^/\s]*@)?(?:(?:www\.)?github\.com|raw\.githubusercontent\.com|codeload\.github\.com|objects\.githubusercontent\.com|gist\.githubusercontent\.com)(?::\d+)?/.+)",
         RegexOptions.IgnoreCase)]
     private static partial Regex NestedProxyRegex();
 }

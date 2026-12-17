@@ -57,7 +57,8 @@ public sealed partial class GitHubAccelService
         [".txt", ".sha256", ".sha512", ".md5", ".sig", ".asc", ".json", ".yml", ".yaml", ".pem"];
     private static readonly string[] NonWindowsMarkers =
         ["linux", "darwin", "macos", "-mac", "_mac", ".mac", "osx", "android", "aarch64", "arm64", ".dmg", ".pkg", ".deb", ".rpm", ".appimage"];
-    private static readonly string[] CredentialQueryKeys = ["token", "access_token", "key", "sig", "signature", "password", "secret"];
+    private static readonly string[] CredentialQueryKeys =
+        ["token", "access_token", "key", "sig", "signature", "password", "secret", "authorization", "auth", "jwt", "bearer", "credential", "credentials", "apikey"];
 
     private readonly IDownloadTransport _transport;
     private readonly GitHubMirrorPool _pool;
@@ -91,6 +92,8 @@ public sealed partial class GitHubAccelService
         var link = GitHubUrlParser.Parse(rawInput);
         if (link.Kind is GitHubLinkKind.Empty or GitHubLinkKind.Invalid || !link.IsGitHub)
             throw new ArgumentException("无法识别为 GitHub 链接，请检查输入。");
+        if (link.Kind == GitHubLinkKind.Unsupported)
+            throw new ArgumentException("该 GitHub 页面不是可下载的文件或 Release（如 issues、pull request），请粘贴仓库主页、Release 页或附件链接。");
         NormalizeUserSha256(userSha256); // 输入错误先于任何网络请求报出
         if (link.Kind == GitHubLinkKind.DirectFile) EnsureGitHubAssetUrl(link.Url); // 用户直链先校验，再去等节点池网络
 
@@ -205,13 +208,56 @@ public sealed partial class GitHubAccelService
             throw new ArgumentException("链接无法解析，请检查输入。");
         if (uri.UserInfo.Length > 0)
             throw new ArgumentException("链接包含内嵌账号信息，经第三方加速节点会泄露凭据，请去掉 user:pass@ 部分或改用官方直连。");
-        foreach (var part in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+        foreach (var part in uri.Query.TrimStart('?').Split(['&', ';'], StringSplitOptions.RemoveEmptyEntries))
         {
-            // 预签名 URL 的键名是复合形式（X-Amz-Signature / X-Amz-Security-Token），按分隔符拆段后精确匹配，
-            // 避免 "key" 这类短词做包含匹配误伤普通参数
             var key = part.Split('=')[0];
-            if (key.Split('-', '_').Any(segment => CredentialQueryKeys.Contains(segment, StringComparer.OrdinalIgnoreCase)))
+            if (IsCredentialQueryKey(key))
                 throw new ArgumentException($"链接查询串含访问凭据（{key}），经第三方加速节点会泄露，请移除后重试或改用官方直连。");
+        }
+    }
+
+    /// <summary>预签名 URL 的键名是复合形式（X-Amz-Signature / X-Amz-Security-Token / accessToken），按分隔符与驼峰拆段后精确匹配，
+    /// 避免 "key" 这类短词做包含匹配误伤普通参数；全小写拼接（accesstoken / apitoken）按后缀兜底。</summary>
+    private static bool IsCredentialQueryKey(string key)
+    {
+        string decoded;
+        try { decoded = Uri.UnescapeDataString(key); }
+        catch (UriFormatException) { decoded = key; }
+        var segments = CamelBoundaryRegex().Replace(decoded, "_").Split(['-', '_', '.', ' '], StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Any(segment => CredentialQueryKeys.Contains(segment, StringComparer.OrdinalIgnoreCase)))
+            return true;
+        return CredentialKeySuffixes.Any(suffix => decoded.EndsWith(suffix, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static readonly string[] CredentialKeySuffixes = ["token", "secret", "password", "signature", "apikey"];
+
+    /// <summary>外层地址的路径里嵌着 GitHub 地址（第三方代理前缀写法）时，按原样下载请求会先到外层代理：
+    /// 内层带账号或凭据查询参数一律拒绝。不做结构化解析（代理对单斜杠协议、反斜杠、编码分隔符、多级嵌套的容忍度各不相同），
+    /// 而是对外层路径与查询的每一级解码结果做特征扫描：出现 "@GitHub 域名" 或凭据类查询键即拒绝。</summary>
+    internal static void EnsureNoProxiedCredentials(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+            return;
+        var text = uri.PathAndQuery + uri.Fragment;
+        for (var round = 0; round < 5; round++)
+        {
+            var normalized = text.Replace('\\', '/');
+            if (GitHubFamilyHostRegex().IsMatch(normalized))
+            {
+                if (ProxiedUserInfoRegex().IsMatch(normalized))
+                    throw new ArgumentException("链接包含内嵌账号信息，经第三方加速节点会泄露凭据，请去掉 user:pass@ 部分或改用官方直连。");
+                foreach (Match match in ProxiedQueryKeyRegex().Matches(normalized))
+                {
+                    var key = match.Groups[1].Value;
+                    if (IsCredentialQueryKey(key))
+                        throw new ArgumentException($"链接查询串含访问凭据（{key}），经第三方加速节点会泄露，请移除后重试或改用官方直连。");
+                }
+            }
+            string next;
+            try { next = Uri.UnescapeDataString(text); }
+            catch (UriFormatException) { return; }
+            if (next == text) return;
+            text = next;
         }
     }
 
@@ -598,4 +644,16 @@ public sealed partial class GitHubAccelService
 
     [GeneratedRegex(@"^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")]
     private static partial Regex ChecksumLineRegex();
+
+    [GeneratedRegex(@"(?<=[a-z0-9])(?=[A-Z])")]
+    private static partial Regex CamelBoundaryRegex();
+
+    [GeneratedRegex(@"(?<![a-z0-9-])(?:[a-z0-9-]+\.)*(?:github\.com|githubusercontent\.com)\.?(?![a-z0-9-])", RegexOptions.IgnoreCase)]
+    private static partial Regex GitHubFamilyHostRegex();
+
+    [GeneratedRegex(@"@(?:[a-z0-9-]+\.)*(?:github\.com|githubusercontent\.com)\.?(?=[/:?#]|$)", RegexOptions.IgnoreCase)]
+    private static partial Regex ProxiedUserInfoRegex();
+
+    [GeneratedRegex(@"[?&;]([^=&;?#/]+)=")]
+    private static partial Regex ProxiedQueryKeyRegex();
 }

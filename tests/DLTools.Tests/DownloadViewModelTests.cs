@@ -305,6 +305,52 @@ public class DownloadViewModelTests : IDisposable
         Assert.Equal("https://raw.githubusercontent.com/o/r/main/f.bin?token=secret", vm.DownloadUrl); // 失败回填便于修改
     });
 
+    [Theory]
+    [InlineData(true, "https://ghproxy.net/https://user:ghp_SECRET@github.com/owner/repo/releases/download/v1/a.zip")]
+    [InlineData(false, "https://ghproxy.net/https://user:ghp_SECRET@github.com/owner/repo/releases/download/v1/a.zip")]
+    [InlineData(true, "https://ghproxy.net/http://user:ghp_SECRET@github.com/owner/repo/releases/download/v1/a.zip")]
+    [InlineData(false, "https://ghproxy.net/http://user:ghp_SECRET@github.com/owner/repo/releases/download/v1/a.zip")]
+    public Task AddDownload_ProxyWrappedGitHubLinkWithCredentials_IsRejectedRegardlessOfAccelSwitch(bool accelEnabled, string leaky) =>
+        OnStaAsync(async () =>
+    {
+        var scheduler = CreateScheduler();
+        var vm = new DownloadViewModel(scheduler, Path.Combine(_workspace.Root, "settings.json"),
+            gitHubAccel: CreateGitHubAccel())
+        {
+            DownloadUrl = leaky,
+            DestinationDirectory = Path.Combine(_workspace.Root, "out"),
+            GitHubAccelEnabled = accelEnabled
+        };
+        Directory.CreateDirectory(vm.DestinationDirectory);
+
+        vm.AddDownloadCommand.Execute(null);
+        await WaitForAsync(() => !vm.IsResolvingGitHub, "凭据拦截应立即结束");
+
+        Assert.Empty(scheduler.Tasks);                     // 关闭加速时原样入队同样会把凭据发给代理
+        Assert.Contains("凭据", vm.StatusText);
+        Assert.False(vm.IsResolvingGitHub);
+    });
+
+    [Fact]
+    public Task AddDownload_GitHubIssuesPage_IsRejectedInsteadOfDownloadingLatestRelease() => OnStaAsync(async () =>
+    {
+        var scheduler = CreateScheduler();
+        var vm = new DownloadViewModel(scheduler, Path.Combine(_workspace.Root, "settings.json"),
+            gitHubAccel: CreateGitHubAccel())
+        {
+            DownloadUrl = "https://github.com/owner/repo/issues/42",
+            DestinationDirectory = Path.Combine(_workspace.Root, "out"),
+            GitHubAccelEnabled = true
+        };
+        Directory.CreateDirectory(vm.DestinationDirectory);
+
+        vm.AddDownloadCommand.Execute(null);
+        await WaitForAsync(() => !vm.IsResolvingGitHub, "应立即结束解析");
+
+        Assert.Empty(scheduler.Tasks);
+        Assert.Contains("不是可下载的文件或 Release", vm.StatusText);
+    });
+
     [Fact]
     public Task AddDownload_GitHubUnreachable_ShowsFailureAndReenablesButton() => OnStaAsync(async () =>
     {

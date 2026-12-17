@@ -60,14 +60,66 @@ public class GitHubAccelServiceTests : IDisposable
     [InlineData("https://github.com/a/b/releases/download/v1/a.zip?token=abc")]
     [InlineData("https://github.com/a/b/releases/download/v1/a.zip?Access_Token=abc")]
     [InlineData("https://raw.githubusercontent.com/a/b/main/f?X-Amz-Signature=abc")]
+    [InlineData("https://github.com/a/b/releases/download/v1/a.zip?authorization=ghp_x")]
+    [InlineData("https://github.com/a/b/releases/download/v1/a.zip?Authorization=Bearer%20x")]
+    [InlineData("https://github.com/a/b/releases/download/v1/a.zip?jwt=x")]
+    [InlineData("https://github.com/a/b/releases/download/v1/a.zip?bearer=x")]
+    [InlineData("https://github.com/a/b/releases/download/v1/a.zip?auth=x")]
+    [InlineData("https://github.com/a/b/releases/download/v1/a.zip?x-auth-credential=x")]
+    [InlineData("https://github.com/a/b/releases/download/v1/a.zip?accessToken=x")]
+    [InlineData("https://github.com/a/b/releases/download/v1/a.zip?apikey=x")]
+    [InlineData("https://github.com/a/b/releases/download/v1/a.zip?apiKey=x")]
+    [InlineData("https://github.com/a/b/releases/download/v1/a.zip?accesstoken=x")]
+    [InlineData("https://github.com/a/b/releases/download/v1/a.zip?privatetoken=x")]
+    [InlineData("https://github.com/a/b/releases/download/v1/a.zip?access.token=x")]
+    [InlineData("https://github.com/a/b/releases/download/v1/a.zip?a=1;token=x")]
+    [InlineData("https://github.com/a/b/releases/download/v1/a.zip?tok%65n=x")]
+    [InlineData("https://github.com/a/b/releases/download/v1/a.zip?access%5Ftoken=x")]
     public void EnsureNoCredentials_RejectsEmbeddedAndQuerySecrets(string url) =>
         Assert.Throws<ArgumentException>(() => GitHubAccelService.EnsureNoCredentials(url));
+
+    [Theory]
+    [InlineData("https://ghproxy.net/https://user:tok@github.com/o/r/releases/download/v1/a.zip")]
+    [InlineData("https://ghproxy.net/http://user:tok@github.com/o/r/releases/download/v1/a.zip")]   // 内层 http：解析器不认作 GitHub
+    [InlineData("https://ghproxy.net/https://user:p@ss@github.com/o/r/releases/download/v1/a.zip")] // 密码含 @
+    [InlineData("https://ghproxy.net/https://user:tok@www.github.com/o/r/releases/download/v1/a.zip")]
+    [InlineData("https://ghproxy.net/https://user:tok@github.com:443/o/r/releases/download/v1/a.zip")]
+    [InlineData("https://ghproxy.net/user:tok@github.com/o/r/releases/download/v1/a.zip")]          // 内层无协议
+    [InlineData("https://ghproxy.net/github.com/o/r/releases/download/v1/a.zip?token=x")]
+    [InlineData("https://ghproxy.net/https%3A%2F%2Fuser:tok%40github.com%2Fo%2Fr%2Fa.zip")]        // 整段编码
+    [InlineData("https://ghproxy.net/https://raw.githubusercontent.com/o/r/main/f.bin?jwt=x")]
+    [InlineData("https://ghproxy.net/user:tok@github.com/o/r/releases/download/v1/a.zip?ref=https://x.com")] // 查询里的 :// 不能误当内层协议
+    [InlineData("https://ghproxy.net/https:/user:tok@github.com/o/r/a.zip")]                    // 单斜杠协议（gh-proxy 会补全）
+    [InlineData("https://p1.example/https://p2.example/https://user:tok@github.com/o/r/a.zip")] // 多级代理
+    [InlineData("https://ghproxy.net/https://user:pa%2Fss@github.com/o/r/releases/download/v1/a.zip")] // 密码含编码的 /
+    [InlineData("https://ghproxy.net/https://user:pa%3Fss@github.com/o/r/a.zip")]               // 密码含编码的 ?
+    [InlineData("https://ghproxy.net/https:\\\\user:tok@github.com\\o\\r\\a.zip")]                // 反斜杠由 Uri 规整为 /
+    [InlineData("https://ghproxy.net/https%253A%252F%252Fuser%253Atok%2540github.com%252Fo%252Fr%252Fa.zip")] // 双重编码
+    [InlineData("https://ghproxy.net/HTTPS://USER:TOK@GITHUB.COM/o/r/a.zip")]
+    [InlineData("https://ghproxy.net//user:tok@github.com/o/r/a.zip")]                          // 协议相对
+    [InlineData("https://p.example/https://api.github.com/repos/o/r/releases?access_token=x")]
+    [InlineData("https://p.example/https://user:tok@gist.github.com/o/abc/raw/f.txt")]
+    [InlineData("https://ghproxy.net/https://github.com/o/r/a.zip?accesstoken=x")]
+    public void EnsureNoProxiedCredentials_RejectsCredentialsInAnyNestedGitHubSpelling(string url) =>
+        Assert.Throws<ArgumentException>(() => GitHubAccelService.EnsureNoProxiedCredentials(url));
+
+    [Theory]
+    [InlineData("https://ghproxy.net/https://github.com/o/r/releases/download/v1/a.zip")]
+    [InlineData("https://github.com/o/r/releases/download/v1/a.zip?token=x")]                // 未套代理：由加速路径自行拦截
+    [InlineData("https://user:pw@nas.local/files/fw.bin")]                                     // 普通下载的自有服务器账号不受影响
+    [InlineData("https://bucket.s3.amazonaws.com/path.v1/file.zip?X-Amz-Signature=abc")]     // 非 GitHub 预签名链接不受影响
+    [InlineData("https://mirror.example/https://example.org/file.zip?token=x")]
+    [InlineData("https://ghproxy.net/https://github.com/o/r/releases/download/v1/a.zip?ref=https://x.com&author=me")]
+    [InlineData("https://ghproxy.net/https://raw.githubusercontent.com/o/r/main/user@example.com.txt")] // 文件名里的 @ 不是账号
+    public void EnsureNoProxiedCredentials_IgnoresLinksWithoutProxiedGitHubCredentials(string url) =>
+        GitHubAccelService.EnsureNoProxiedCredentials(url);
 
     [Theory]
     [InlineData("https://github.com/a/b/releases/download/v1/a.zip")]
     [InlineData("https://github.com/a/b/releases/download/v1/a.zip?download=1")]
     [InlineData("https://github.com/a/b/releases/download/v1/a.zip?raw=true")]
     [InlineData("https://github.com/a/b/releases/download/v1/a.zip?monkey=1&keyboard=2&keyid=3&tokenized=4")] // 普通参数名不被误伤
+    [InlineData("https://github.com/a/b/releases/download/v1/a.zip?author=1&oauth=2")]
     public void EnsureNoCredentials_AcceptsPlainUrls(string url) => GitHubAccelService.EnsureNoCredentials(url);
 
     [Fact]
