@@ -112,6 +112,30 @@ public class GitHubUrlParserTests
     }
 
     [Fact]
+    public void Parse_PairedTrailingParenthesis_IsPartOfFileName()
+    {
+        var link = GitHubUrlParser.Parse("(see https://raw.githubusercontent.com/o/r/main/Page_(note).md)");
+        Assert.Equal("Page_(note).md", link.FileName); // 成对括号不是句子标点
+    }
+
+    [Fact]
+    public void Parse_UnpairedTrailingParenthesis_IsPunctuation()
+    {
+        var link = GitHubUrlParser.Parse("download (https://raw.githubusercontent.com/o/r/main/a.md)");
+        Assert.Equal("a.md", link.FileName);
+    }
+
+    [Theory]
+    [InlineData("https://raw.githubusercontent.com/o/r/main/NUL.txt", "_NUL.txt")]
+    [InlineData("https://raw.githubusercontent.com/o/r/main/CON", "_CON")]
+    [InlineData("https://raw.githubusercontent.com/o/r/main/com1.exe", "_com1.exe")]
+    [InlineData("https://raw.githubusercontent.com/o/r/main/name.?raw=true", "name")]   // 不能以点结尾
+    public void Parse_WindowsUnsafeFileNames_AreSanitized(string url, string expectedFileName)
+    {
+        Assert.Equal(expectedFileName, GitHubUrlParser.Parse(url).FileName);
+    }
+
+    [Fact]
     public void Parse_QuotedUrl_IsUnwrapped()
     {
         var link = GitHubUrlParser.Parse("\"https://github.com/owner/repo\"");

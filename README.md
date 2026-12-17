@@ -19,7 +19,7 @@ C# / .NET 8 / WPF 的常用工具集合。左侧选择“固件烧录”“项�
 | 离线授权 | 管理我方设备档案，输入六位申请码并生成六位授权码，无需联网 |
 | 客户端 DEMO | 提供 WinForms、WPF 两套示例，演示验证、激活保存和错误限次 |
 | IP 纯净度 | 检测当前出口 IP 的网络身份与隐私标记，并单独显示 ChatGPT / Claude 连通性、出口一致性与 UDP 出口 |
-| 高速下载 | 多连接 HTTP Range 分段下载（连接数自学习上限、慢连接自动甩负载），断点续传、限速、镜像清单竞速与 SHA-256 校验，可与烧录/打包并行 |
+| 高速下载 | 多连接 HTTP Range 分段下载（连接数自学习上限、慢连接自动甩负载），断点续传、限速、镜像清单竞速与 SHA-256 校验，GitHub 链接公共镜像加速（Release 解析、节点测速择优），可与烧录/打包并行 |
 | C盘清理 | 按类别安全清理可再生缓存与 AI 工具产物；对话数据库/模型仅展示，记忆与配置永不触碰，逐条审计 |
 
 ## 高速下载
@@ -28,9 +28,10 @@ C# / .NET 8 / WPF 的常用工具集合。左侧选择“固件烧录”“项�
 2. 多任务队列默认同时运行 3 个（可设 1-8），每个任务按连接数分段并发下载；暂停/取消/关闭程序均保留续传记录（目标旁的 `.dltmp` / `.dltask.json`），重新添加同一地址自动续传。下载与烧录、打包互不阻塞。
 3. 下载完成自动做长度核对与 SHA-256 校验（填了期望值或从清单导入时），失败保留临时文件供排查；目标文件已存在时自动改名为 `名称 (n).扩展`，不覆盖。
 4. “从镜像清单导入”支持公司自建 `manifest.json`（https 公网地址）：每个文件必须带 `size` 与 `sha256`，多节点自动竞速选择最快地址并顺序 failover，清单分发强制校验。
-5. 能力边界：仅 http/https 直链（不含视频解析、BT）；代理仅 HTTP host:port（不含认证与 SOCKS）；清单与镜像节点地址必须是 https 公网地址。
+5. GitHub 链接加速（默认开启，可取消勾选“GitHub 链接自动走公共镜像加速”）：粘贴仓库主页、Release 页、Release 附件、`blob`/`raw` 或源码压缩包链接即可。仓库主页与 Release 页会经 GitHub API 镜像解析出资产并优先选择 Windows 安装包，校验值按“手填 > Release 自带 digest > SHA256SUMS”的顺序确定；随后对官方直连与公共镜像节点做探活与稳态测速，取最快节点下载、其余节点（含直连）依次 failover。解析出的地址必须落在 GitHub 官方域名且属于目标仓库，含令牌/账号的链接一律拒绝经代理。加速节点为第三方公益代理，仅用于公开资源，节点缓存 6 小时（`%APPDATA%\JLinkRTTViewer\downloads\github-mirrors-cache.json`）。
+6. 能力边界：仅 http/https 直链（不含视频解析、BT）；代理仅 HTTP host:port（不含认证与 SOCKS）；清单与镜像节点地址必须是 https 公网地址；GitHub 加速是“最快节点 + 其余节点顺序 failover”，不做多节点并行聚合。
 
-设置持久化在 `%APPDATA%\JLinkRTTViewer\downloads\settings.json`，与烧录偏好、打包档案互相独立。实现与验证边界见[高速下载验收记录](docs/验收记录-高速下载.md)，阶段提交及审查见[功能日志](高速下载功能更新日志.md)。需要重跑本机真实传输集成测试时：
+设置持久化在 `%APPDATA%\JLinkRTTViewer\downloads\settings.json`，与烧录偏好、打包档案互相独立。实现与验证边界见[高速下载验收记录](docs/验收记录-高速下载.md)，阶段提交及审查见[功能日志](高速下载功能更新日志.md)；GitHub 加速的开发记录见 [GitHub加速功能更新日志](GitHub加速功能更新日志.md)。GitHub 加速的链接识别、镜像节点池与两阶段测速移植自开源项目 [github-fast-download](https://github.com/shimu-huang666/github-fast-download)（MIT License，Copyright (c) 2026 黄鑫俊），有删改；完整许可文本见 [第三方软件声明](THIRD-PARTY-NOTICES.md)。需要重跑本机真实传输集成测试时：
 
 ```powershell
 $env:DLTOOLS_DOWNLOAD_INTEGRATION = '1'
@@ -252,7 +253,7 @@ DL小工具.sln
   Services/Authorization/ # 六位计算、DPAPI档案、加密备份恢复
   Services/IpScanService.cs # 不依赖WPF的IPv4 /24 ICMP扫描
   Services/IpPurity/      # 出口纯净度：白名单传输、情报、STUN、评分与编排
-  Services/Downloads/ # 多连接分段下载：引擎/调度器/续传日志/镜像清单/设置存储
+  Services/Downloads/ # 多连接分段下载：引擎/调度器/续传日志/镜像清单/设置存储/GitHub 加速（链接识别、节点池、两阶段测速）
   Services/Cleanup/       # C盘清理：规则目录、PathGuard、遍历、执行器、审计日志
   Resources/              # 共享样式及既有翻译资源
 tests/                    # xUnit、子进程与安装测试
@@ -292,6 +293,7 @@ J-Link DLL可放在EXE旁，也支持SEGGER安装目录、IAR捆绑目录和PATH
 | 2026-11-21 高速下载二轮审查修复 | 用户要求再次开启多 agent 审查，5 维独立复审确认终审结论，修复 3×P1+2×P2（弱 ETag 禁入 If-Range 并退出续传验证器/Last-Modified 双侧判定/SendAsync 响应头超时 60s/finally 落盘防护/journal 持久化非致命化），新增 4 用例：全仓 537 通过/0 失败/44 跳过，门控 556/25/0（含真实回环头挂起超时恢复用例）；遗留 P2/P3 五条已登记功能日志，2026-11-21 随分支一并合入 `main` |
 | 2026-11-21 导航液态玻璃选中胶囊 | 左侧导航改造为 StackPanel + 纯视觉胶囊层（不参与命中测试、不改 ViewModel 与页面、不新增 NuGet 依赖）：切页时 460ms BackEase 滑动 + 纵向拉伸回弹（1→1.24→0.96→1），启动与窗口缩放无动画落位；外观全部资源化（DynamicResource）便于整键换肤。Release 构建零警告零错误；UIA 实机验证浅/深主题启动落位、动画中途拉伸帧、落定对齐、缩放校正与页面布局无回归；用户实测确认 |
 | 2026-11-25 IP 纯净度 | 自 `feature/ip-purity-check` 合入 `main`：Release 构建零警告零错误；排除实网项后 600 通过、0 失败、44 跳过。实网检测 1 次通过。窗口截图见 `docs/images/ip-purity-*.png`。用户简单测试确认符合要求 |
+| 2026-12-15 GitHub 加速 | 于 `feature/github-accel` 开发（A/B/C 各经独立审查）：Release 构建零警告零错误，全仓 745 通过/0 失败/46 跳过（GitHub 加速相关 211 例含 ViewModel 接线）；移植 MIT 项目 github-fast-download 并加固（节点准入按 IdnHost 判定、首跳白名单与仓库归属校验、fake-IP 兼容）。真实公网联调：ripgrep Release 页 15 秒完成解析、31 节点探活、下载与 SHA-256 校验；下载页 UI 冒烟截图 `docs/images/download-github-accel-*.png`。尚未合入 `main`，待用户验收 |
 
 干净目标机运行时安装、异机授权恢复、重装恢复、真实断电、150% DPI，以及硬件取消/忙碌关窗等完整烧录回归仍待现场验收；2026-11-11 烧录页 MVVM 化改动了界面绑定（输入校验提示、按钮状态、阶段颜色、日志滚动），烧录页 UI 人工回归同样待补。高速下载与 C盘清理均以用户 2026-11-10 实测确认为准；IP 纯净度以用户 2026-11-25 简单测试确认为准。高速下载的公网大文件与自建清单联调细节、UI 截图（docs/images/download-ui.png），以及 C盘清理的 UI 截图与首次完整清理数字待补充记录。
 

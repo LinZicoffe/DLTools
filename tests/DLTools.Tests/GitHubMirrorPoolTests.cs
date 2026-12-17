@@ -183,6 +183,9 @@ public class GitHubMirrorPoolTests : IDisposable
         var mirrors = await pool.LoadAsync();
         Assert.Single(transport.SnapshotRequests()); // ≥20 即截断，不再打后续源
         Assert.Contains("https://n19.example.com", mirrors);
+        Assert.DoesNotContain("https://n20.example.com", mirrors); // 合并时在线节点截断 20
+        Assert.True(Enumerable.Range(0, mirrors.Count).First(i => mirrors[i] == "https://n19.example.com")
+            < Enumerable.Range(0, mirrors.Count).First(i => mirrors[i] == GitHubMirrorPool.FallbackMirrors[0])); // 兜底仍进入列表
     }
 
     [Fact]

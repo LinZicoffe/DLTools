@@ -508,19 +508,22 @@ public class GitHubAccelServiceTests : IDisposable
         {
             if (request.Url.Contains("jsdelivr") || request.Url.Contains("github.io")) return Task.FromResult(Json(HubEmpty));
             if (request.Url.Contains("/releases/latest"))
-                return Task.FromResult(Json(Release(("app-windows-x64.exe", Total, "sha256:" + Digest))));
+                return Task.FromResult(Json(Release(("app-windows-x64.exe", 0, "sha256:" + Digest)))); // API 未给 size
             if (request.Url == AssetUrl) return Task.FromResult(Serving(Total, 512 * 1024, request));
             if (request.Url.StartsWith("https://ghfast.top/")) return Task.FromResult(Serving(Total, Big.Length, request));
             return Task.FromResult(FakeDownloadTransport.Status(500));
         });
         var service = new GitHubAccelService(transport,
             new GitHubMirrorPool(transport, Path.Combine(_workspace.Root, "cache.json"), () => 1_000_000), Clock, _ => []);
+        var progress = new List<string>();
 
         var plan = await service.PlanAsync("https://github.com/owner/repo/releases/latest", _workspace.Root,
-            connections: 8, startPaused: true);
+            connections: 8, startPaused: true, report: progress.Add);
 
         Assert.Equal("app-windows-x64.exe", plan.Asset.FileName);
-        Assert.Equal(Total, plan.Asset.Size); // 解析阶段未知，按多数表决补全
+        Assert.Equal(Total, plan.Asset.Size); // 解析阶段 API 未给尺寸，按存活节点报告值补全
+        Assert.Contains(progress, message => message.Contains("节点池"));
+        Assert.Contains(progress, message => message.Contains("测速"));
         Assert.Equal("https://ghfast.top/" + AssetUrl, plan.Options.Url);
         Assert.Equal(AssetUrl, plan.Options.MirrorUrls[0]); // 官方直连作为 failover
         Assert.Equal(Digest, plan.Options.ExpectedSha256);
@@ -543,6 +546,70 @@ public class GitHubAccelServiceTests : IDisposable
 
         Assert.Equal("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789", plan.Options.ExpectedSha256);
         Assert.Equal(AssetUrl, plan.Options.Url);
+        Assert.Equal(Total, plan.Asset.Size); // 直链解析阶段尺寸未知，测速后补全
+    }
+
+    [Fact]
+    public async Task Resolve_ExplicitTagAssetFromOtherTag_IsRejected()
+    {
+        // 显式 tag 的链接，镜像却给出同仓库另一 tag 的附件（并附真实 digest）
+        var transport = new FakeDownloadTransport((request, _) => Task.FromResult(request.Url.Contains("/releases/tags/v1")
+            ? Json("""{"tag_name":"v2","assets":[{"name":"a.exe","size":10,"browser_download_url":"https://github.com/owner/repo/releases/download/v2/a.exe","digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]}""")
+            : NotFound()));
+        var service = new GitHubAccelService(transport,
+            new GitHubMirrorPool(transport, Path.Combine(_workspace.Root, "cache.json"), () => 1_000_000), Clock, _ => []);
+
+        var error = await Assert.ThrowsAsync<DownloadTransportException>(() => service.ResolveAsync(
+            GitHubUrlParser.Parse("https://github.com/owner/repo/releases/tag/v1"), []));
+
+        Assert.True(error.Terminal);
+        Assert.Contains("tag", error.Message);
+    }
+
+    [Theory]
+    [InlineData("https://github.com/owner/repo/releases/tag/v1.0.0+build.1", "https://github.com/owner/repo/releases/download/v1.0.0+build.1/a.exe")]
+    [InlineData("https://github.com/owner/repo/releases/tag/v1.0.0+build.1", "https://github.com/owner/repo/releases/download/v1.0.0%2Bbuild.1/a.exe")] // GitHub 实际输出 %2B
+    [InlineData("https://github.com/owner/repo/releases/tag/v1.0.0%2Bbuild.1", "https://github.com/owner/repo/releases/download/v1.0.0+build.1/a.exe")]
+    public async Task Resolve_TagWithPlusSign_AcceptsMatchingTagAsset(string pageUrl, string assetUrl)
+    {
+        var tag = pageUrl[(pageUrl.LastIndexOf("/tag/", StringComparison.Ordinal) + 5)..];
+        var transport = new FakeDownloadTransport((request, _) => Task.FromResult(request.Url.Contains("/releases/tags/" + tag)
+            ? Json($$"""{"tag_name":"x","assets":[{"name":"a.exe","size":10,"browser_download_url":"{{assetUrl}}"}]}""")
+            : NotFound()));
+        var service = new GitHubAccelService(transport,
+            new GitHubMirrorPool(transport, Path.Combine(_workspace.Root, "cache.json"), () => 1_000_000), Clock, _ => []);
+
+        var asset = await service.ResolveAsync(GitHubUrlParser.Parse(pageUrl), []);
+
+        Assert.Equal(assetUrl, asset.Url); // "+" 与 %2B 两侧任意组合都不误拒
+    }
+
+    [Fact]
+    public async Task Probe_DnsResolutionExceedingBudget_NodeSkippedAndCancellationPropagates()
+    {
+        var transport = new FakeDownloadTransport((request, _) => Task.FromResult(Serving(Total, Big.Length, request)));
+        var service = new GitHubAccelService(transport,
+            new GitHubMirrorPool(transport, Path.Combine(_workspace.Root, "cache.json"), () => 1_000_000), Clock,
+            host =>
+            {
+                if (host == "slow-dns.example.com")
+                {
+                    Thread.Sleep(400);
+                    return [IPAddress.Parse("1.1.1.1")];
+                }
+                return [];
+            },
+            TimeSpan.FromMilliseconds(50));
+
+        var ranked = await service.ProbeAsync(AssetUrl, ["https://slow-dns.example.com", "https://fast-dns.example.com"]);
+
+        Assert.Contains(ranked, item => item.Mirror == "https://fast-dns.example.com");
+        Assert.DoesNotContain(ranked, item => item.Mirror == "https://slow-dns.example.com"); // 预算内未解析完，本次不参与
+
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => service.ProbeAsync(AssetUrl, ["https://fast-dns.example.com"], cts.Token));
     }
 
     [Fact]

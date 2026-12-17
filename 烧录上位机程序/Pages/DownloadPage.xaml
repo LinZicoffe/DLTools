@@ -81,6 +81,11 @@
                                VerticalAlignment="Center" Margin="10,0,0,0"
                                Foreground="{StaticResource TextSecondaryBrush}"/>
                 </Grid>
+                <CheckBox Content="GitHub 链接自动走公共镜像加速（解析 Release 并测速择优）"
+                          IsChecked="{Binding GitHubAccelEnabled}" Margin="0,10,0,0"
+                          AutomationProperties.Name="GitHub 镜像加速"/>
+                <TextBlock Text="加速节点为第三方公益代理，仅用于公开资源：请勿粘贴包含令牌或账号的链接。仓库主页 / Release 页会自动解析出资产，优先选择 Windows 安装包并尽量校验 SHA-256。"
+                           Margin="20,4,0,0" Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap"/>
             </StackPanel>
         </Border>
 

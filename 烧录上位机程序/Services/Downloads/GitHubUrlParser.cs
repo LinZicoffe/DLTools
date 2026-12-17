@@ -38,7 +38,11 @@ public static partial class GitHubUrlParser
         string url;
         var match = ExtractUrlRegex().Match(text);
         if (match.Success)
-            url = match.Value.TrimEnd('.', ',', ';', ')');
+        {
+            url = match.Value.TrimEnd('.', ',', ';');
+            // 右括号落单才视为句子标点；成对括号属于文件名（如 wiki 页面 Page_(note)）
+            if (url.EndsWith(')') && url.Count(c => c == ')') > url.Count(c => c == '(')) url = url[..^1];
+        }
         else if (OwnerRepoShorthandRegex().IsMatch(text))
             url = $"https://github.com/{text}";
         else
@@ -122,11 +126,20 @@ public static partial class GitHubUrlParser
         return new GitHubLink(GitHubLinkKind.Invalid, url);
     }
 
+    private static readonly HashSet<string> WindowsReservedNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+    };
+
+    /// <summary>非法字符替换为下划线；Windows 不允许以点/空格结尾，"."/".." 与保留设备名（CON、NUL、COM1…）不能直接做文件名。</summary>
     private static string SanitizeFileName(string name)
     {
         var invalid = Path.GetInvalidFileNameChars();
-        var cleaned = new string(name.Select(c => invalid.Contains(c) ? '_' : c).ToArray()).Trim();
-        return cleaned.Length > 0 ? cleaned : "github_file";
+        var cleaned = new string(name.Select(c => invalid.Contains(c) ? '_' : c).ToArray()).Trim().TrimEnd('.', ' ');
+        if (cleaned.Length == 0) return "github_file";
+        if (WindowsReservedNames.Contains(cleaned.Split('.')[0])) cleaned = "_" + cleaned;
+        return cleaned;
     }
 
     [GeneratedRegex(@"https?://[^\s'""<>]+", RegexOptions.IgnoreCase)]

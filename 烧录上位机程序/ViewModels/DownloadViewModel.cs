@@ -15,16 +15,20 @@ public partial class DownloadViewModel : ObservableObject
     private readonly DownloadScheduler _scheduler;
     private readonly DownloadSettingsStore _store;
     private readonly MirrorManifestService _manifestService;
+    private readonly GitHubAccelService? _injectedGitHubAccel;
+    private GitHubAccelService _gitHubAccel;
     private readonly Dispatcher _dispatcher;
     private readonly Dictionary<Guid, DownloadTaskViewModel> _rowsById = [];
 
     public DownloadViewModel(DownloadScheduler? scheduler = null, string? settingsPath = null,
-        Dispatcher? dispatcher = null, MirrorManifestService? manifestService = null)
+        Dispatcher? dispatcher = null, MirrorManifestService? manifestService = null,
+        GitHubAccelService? gitHubAccel = null)
     {
         _dispatcher = dispatcher ?? Dispatcher.CurrentDispatcher;
         _store = new DownloadSettingsStore(settingsPath);
         _scheduler = scheduler ?? DownloadScheduler.Shared;
         _manifestService = manifestService ?? new MirrorManifestService();
+        _injectedGitHubAccel = gitHubAccel;
 
         DownloadSettings settings;
         try
@@ -43,6 +47,7 @@ public partial class DownloadViewModel : ObservableObject
         ProxyPort = settings.ProxyPort;
         DestinationDirectory = ResolveDefaultDestination(settings.LastDestinationDirectory);
         _scheduler.UpdateSettings(settings);
+        _gitHubAccel = CreateGitHubAccel(settings);
 
         _scheduler.TaskChanged += OnSchedulerTaskChanged;
         _scheduler.TasksChanged += OnSchedulerTasksChanged;
@@ -62,6 +67,11 @@ public partial class DownloadViewModel : ObservableObject
     [ObservableProperty] private string _maxRateKBText = "";     // 留空 = 使用全局限速
     [ObservableProperty] private string _sha256Text = "";        // 留空 = 不校验
     [ObservableProperty] private bool _startPaused;
+    [ObservableProperty] private bool _gitHubAccelEnabled = true; // GitHub 链接自动走公共镜像加速（仅公开资源）
+
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(AddDownloadCommand))]
+    private bool _isResolvingGitHub;
 
     [ObservableProperty] private string _statusText = "";
 
@@ -187,10 +197,18 @@ public partial class DownloadViewModel : ObservableObject
             return;
         }
 
+        var fullDestination = Path.GetFullPath(destination);
+        var link = GitHubUrlParser.Parse(url);
+        if (GitHubAccelEnabled && link.IsGitHub)
+        {
+            StartGitHubDownload(url, fullDestination, connections, maxRate, sha256);
+            return;
+        }
+
         _scheduler.Enqueue(new DownloadOptions
         {
             Url = url,
-            DestinationDirectory = Path.GetFullPath(destination),
+            DestinationDirectory = fullDestination,
             Connections = connections,
             MaxRateKBps = maxRate,
             ExpectedSha256 = sha256,
@@ -200,7 +218,50 @@ public partial class DownloadViewModel : ObservableObject
         DownloadUrl = "";
         SaveLastDestination(destination);
     }
-    private bool CanAddDownload() => DownloadUrl.Trim().Length > 0 && DestinationDirectory.Trim().Length > 0;
+    private bool CanAddDownload() =>
+        DownloadUrl.Trim().Length > 0 && DestinationDirectory.Trim().Length > 0 && !IsResolvingGitHub;
+
+    /// <summary>GitHub 链接走加速：解析与测速在后台进行，期间禁用添加按钮；输入框立即清空防重复提交。
+    /// 不注册到 BackgroundTaskHost——它是全应用独占宿主，下载按设计可与烧录/打包并行。</summary>
+    private void StartGitHubDownload(string input, string destination, int connections, long? maxRate, string sha256)
+    {
+        var startPaused = StartPaused;
+        IsResolvingGitHub = true;
+        StatusText = "正在解析 GitHub 链接并测速，请稍候…";
+        DownloadUrl = "";
+        SaveLastDestination(destination);
+        _ = ResolveGitHubAsync(input, destination, connections, maxRate, startPaused, sha256);
+    }
+
+    private async Task ResolveGitHubAsync(string input, string destination, int connections, long? maxRate,
+        bool startPaused, string sha256)
+    {
+        try
+        {
+            var plan = await _gitHubAccel.PlanAsync(input, destination, connections, maxRate, startPaused, sha256,
+                message => _ = _dispatcher.InvokeAsync(() => StatusText = message)).ConfigureAwait(true);
+            _scheduler.Enqueue(plan.Options);
+            var node = plan.Candidates.Count > 0 ? plan.Candidates[0].Label : "官方直连";
+            var checksum = plan.Options.ExpectedSha256.Length == 64 ? "将校验 SHA-256" : "无官方校验值，仅做长度对账"; // 手填校验值同样生效
+            StatusText = $"GitHub 加速：{plan.Asset.FileName}（节点：{node}，{checksum}）" + (startPaused ? "，已加入队列（暂停状态）" : "，已加入下载队列");
+        }
+        catch (Exception error) when (error is ArgumentException or DownloadTransportException or IOException)
+        {
+            // 失败回填链接：用户可就地修改（如去掉令牌）后重试。不再提示"关闭加速改用直连"——
+            // 探活候选始终包含官方直连，走到失败说明直连同样不可用
+            DownloadUrl = input;
+            StatusText = "GitHub 加速失败：" + error.Message;
+        }
+        catch (Exception error)
+        {
+            DownloadUrl = input;
+            StatusText = "GitHub 加速出现未预期的错误：" + error.Message;
+        }
+        finally
+        {
+            IsResolvingGitHub = false;
+        }
+    }
 
     [RelayCommand]
     private void BrowseDestination()
@@ -240,8 +301,12 @@ public partial class DownloadViewModel : ObservableObject
             return;
         }
         _scheduler.UpdateSettings(settings);
+        _gitHubAccel = CreateGitHubAccel(settings); // 代理设置保存后，解析与测速同引擎一样用新代理
         StatusText = "下载设置已保存。";
     }
+
+    private GitHubAccelService CreateGitHubAccel(DownloadSettings settings) =>
+        _injectedGitHubAccel ?? new GitHubAccelService(new DownloadHttpTransport(settings));
 
     private void SaveLastDestination(string directory)
     {

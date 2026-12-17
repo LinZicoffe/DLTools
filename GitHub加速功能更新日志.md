@@ -19,7 +19,7 @@
 |----|----------|--------------|------|
 | A | 移植 GitHub 链接识别器与镜像节点池（内置兜底 + MirrorHub 在线拉取 + 本地缓存），含单元测试 | Services/Downloads/GitHubUrlParser.cs、GitHubMirrorPool.cs；tests/DLTools.Tests/GitHubUrlParserTests.cs、GitHubMirrorPoolTests.cs | 已完成 |
 | B | GitHub 解析与两阶段稳态测速服务：API 镜像取 repo/Release 信息、64KB 探活 + 前 10 稳态测速、尺寸多数表决、校验值来源优先级（用户手填 > API 原生 asset.digest > SHA256SUMS.txt）、跨平台资产优选 Windows x64、含凭据 URL 拒走代理、候选地址首跳前的公网校验（须兼容 fake-IP DNS 环境，并处理既有 DownloadUrlGuard 的 IdnHost 差异），产出排序后的 DownloadOptions，含单元测试 | Services/Downloads/GitHubAccelService.cs、DownloadUrlGuard.cs（EnsureManifestUrl）；tests/DLTools.Tests/GitHubAccelServiceTests.cs、DownloadUrlGuardTests.cs | 已完成 |
-| C | 下载页接线：GitHub 链接自动识别、加速开关、后台线程解析/测速与进度提示、异步入队；异常契约（ArgumentException 与终态 DownloadTransportException 同时捕获）；B 审查遗留小修（直连 404 文案、tag 归属校验、在线节点截断、SHA256SUMS 直连优先、尺寸补全与 DNS 预算用例）；文件名保留名/TrimEnd(')') 兜底；构建/测试/UI 验证；README 与 docs 记录（含 MIT 来源与版权声明） | ViewModels/DownloadViewModel.cs、Pages/DownloadPage.xaml、GitHubAccelService.cs、GitHubMirrorPool.cs；README.md | 未开始 |
+| C | 下载页接线：GitHub 链接自动识别、加速开关、后台线程解析/测速与进度提示、异步入队；异常契约（ArgumentException 与终态 DownloadTransportException 同时捕获）；B 审查遗留小修（直连 404 文案、tag 归属校验、在线节点截断、SHA256SUMS 直连优先、尺寸补全与 DNS 预算用例）；文件名保留名/TrimEnd(')') 兜底；构建/测试/UI 验证；README 与 docs 记录（含 MIT 来源与版权声明） | ViewModels/DownloadViewModel.cs（AddDownload、StartGitHubDownload、ResolveGitHubAsync、CreateGitHubAccel）、Pages/DownloadPage.xaml、GitHubAccelService.cs、GitHubMirrorPool.cs、GitHubUrlParser.cs、README.md、THIRD-PARTY-NOTICES.md；tests/DLTools.Tests/DownloadViewModelTests.cs、DownloadPageScreenshotTests.cs、DownloadGitHubIntegrationTests.cs；docs/images/download-github-accel-*.png | 已完成 |
 
 ## 已知风险
 
@@ -33,29 +33,80 @@
 8. 既有测试 IpPurityRunnerTests（IP 纯净度功能，非本任务范围）在全量套件中多个用例偶发失败（Run_CancelInterruptsTheRequestAndTimeoutFinishesWithWhatItHas、Run_PublishesIncrementalSnapshotsAndScoresASplitExit，均为时序断言），单跑均绿；已在临时 worktree 对 main 基线（不含本功能任何改动）跑全量对照，基线同样偶发失败，确证与本任务无关。本任务未改动该文件，建议另行加固。
 9. fake-IP DNS 环境（如 Clash TUN 把域名解析到 198.18/15）：测速放行不够——GitHub 附件必 302，重定向跳经 EnsureManifestUrl 仍会被拒。已闭环：DownloadUrlGuard.EnsureManifestUrl 统一放行 RFC 2544 基准测试段（198.18/15 正常网络不路由到内网服务），探活、下载、重定向同口径；其余保留段仍拒。
 10. 生产 SocketsHttpHandler 未配置代理时沿用系统代理：环回防护的实际效果部分依赖代理行为，TLS 证书校验为第二道防线。
-11. 域名节点的 DNS 解析在测速前执行：已改为并行 + 10 秒整体预算（Dns.GetHostAddresses 同步阻塞且不可取消，预算内未完成的节点本次不参与）。UI 线程直调仍会卡顿，待办 C 须在后台线程执行并给出进度提示。最坏耗时（节点池 15s + API 镜像 60s + 校验文件 25s + DNS 10s + 测速约 20s）需 C 的进度提示覆盖。
-12. IPv6 fake-IP 未覆盖：sing-box 等代理的 inet6 fake-IP 段（fc00::/18）落在 ULA，IsPublicAddress 仍拒；该环境下全部域名节点与重定向会被拒。不放行 ULA（与真实内网重叠），留待 C 评估是否检测"全部解析到同一 ULA 子段"并明确提示。
+11. 域名节点的 DNS 解析在测速前执行：已改为并行 + 10 秒整体预算（Dns.GetHostAddresses 同步阻塞且不可取消，预算内未完成的节点本次不参与）。下载页接线已在后台线程执行解析与测速，并按阶段更新状态提示（加载节点池 / 解析 Release / 测速 N 个节点）；最坏耗时（节点池 15s + API 镜像 60s + 校验文件 25s + DNS 10s + 测速约 20s）期间"添加下载"按钮禁用且状态栏有进度文字，无更细的百分比。
+12. IPv6 fake-IP 未覆盖：sing-box 等代理的 inet6 fake-IP 段（fc00::/18）落在 ULA，IsPublicAddress 仍拒；该环境下全部域名节点与重定向会被拒。不放行 ULA（与真实内网重叠），是否检测"全部解析到同一 ULA 子段"并明确提示留作后续。
 13. 198.18/15 放行同时作用于自建镜像清单链路（FilterMirrorUrls / MirrorManifestService）；IP 字面量节点可过 EnsureManifestUrl 但仍被节点池准入 IsAcceptableNode 拒，口径略不一致（字面量节点不现实，影响可忽略）。可利用性：需持有对应域名的有效 TLS 证书，低。
 14. 仓库改名/转移后的旧链接：API 返回新 owner/repo 的地址，会被归属校验终态拒绝（fail-closed），文案可提示改用新地址。
-15. PlanAsync 对输入错误混抛 ArgumentException（链接无法识别、SHA 格式）与终态 DownloadTransportException（域名/归属/凭据/不可达），待办 C 接线须同时捕获。
+15. PlanAsync 对输入错误混抛 ArgumentException（链接无法识别、SHA 格式）与终态 DownloadTransportException（域名/归属/凭据/不可达），下载页接线已同时捕获。
 16. 可达性探测使"Release 无附件"路径最坏 API 耗时约 90 秒；DNS 预算超时后 30 个阻塞的 Dns.GetHostAddresses 仍占用线程池线程直至 DNS 超时（无副作用，仅资源占用）。
+17. GitHub 加速开关为会话级（默认开启），未持久化到下载设置：需要长期关闭的用户每次启动都要手动取消勾选。
+18. ResolveGitHubAsync 无取消令牌且不计入关窗确认的活跃工作：关窗时续体被已关闭的 Dispatcher 丢弃、不会入队，解析在线程池跑到有界超时；极小窗口内入队后进程退出等同杀进程，依赖既有续传记录。按轻量化范围接受。
+19. DownloadPageScreenshotTests 与 IpPurityScreenshotTests 同时开门控会二次创建 Application 抛异常（沿用既有截图测试模式），两个开关须分别运行。
+20. 真实联调用例断言各存活节点 TotalSize 与资产尺寸一致，若某节点返回无 Content-Length 的 200 会误报；仅门控运行，影响有限。
+21. 含 "/" 的 tag（如 release/1.0）：GitHubUrlParser 对 Release 页只取首段（parts[4]），会查错 tag 并报"没有附件"；附件直链取不到 digest（仍可下载）。属链接识别的既有限制，此类 tag 请改用附件直链或关闭加速。
+22. 解析中截图 download-github-accel-resolving-1280.png 由 UI 冒烟测试手工置位，输入框仍显示链接，与真实流程"立即清空"不符，仅证据口径问题。
 
 ## 其他
 
 1. 后续可选增强（本次不做）：尾部对冲（hedging）、多节点并行聚合、HTTP/2 评估、git clone 加速、15 分钟本地测速缓存（连续任务免重复测速）。本实现为"最快节点 + failover"。
-2. GitHubUrlParser.SanitizeFileName 未处理 ".." 与 Windows 保留名（CON/NUL 等），裸 github.com 单段路径按普通直链处理——待办 C 接线时兜底。
+2. GitHubUrlParser.SanitizeFileName 已在待办 C 处理：Windows 保留设备名加下划线前缀、尾部点/空格剥除（".." 在 URI 规范化阶段即被折叠，到不了清洗函数）；裸 github.com 单段路径仍按普通直链处理（IsGitHub=false）。
 3. 参考仓库最新提交 648c13a 仅改 README（源码相对已研读的 3bdc88f 无变化）。README 披露并已并入待办 B 的设计点：asset.digest 校验、Windows 资产优选、含凭据 URL 禁走代理。
-4. 约束 4 要求的"docs 记录"（README/docs 提及 MIT 参考仓库与版权声明）在待办 C 收尾时完成。
+4. 约束 4 要求的"docs 记录"已在待办 C 完成：README 功能表/使用说明/验证表记录 MIT 参考仓库与版权声明，THIRD-PARTY-NOTICES.md 保留上游完整许可文本。
 5. 参考仓库浅克隆：旧版 %TEMP%/github-fast-download-ref、新版 %TEMP%/github-fast-download-ref-new（会话临时产物，不入库，任务结束后清理）。
-6. GitHubUrlParser.CleanInputUrl 的 TrimEnd('.', ',', ';', ')') 会截掉以 ')' 结尾的合法文件名（与参考实现一致）——待办 C 兜底。
+6. GitHubUrlParser.CleanInputUrl 的尾部处理已在待办 C 修正：右括号落单才视为句子标点，成对括号属于文件名（如 wiki 页面 Page_(note)）。
 7. 审查建议未采纳项：无。第 4 轮建议"剥方括号在 .NET 8 为空操作可删"——保留并注明仅作防御（防实现差异导致环回放行），零逻辑变更。
 8. 对已提交待办 A 的后续调整（随 B 提交）：节点池合并顺序由"兜底在前"改为"在线节点在前"（MirrorHub 维护的是当前活跃节点；原顺序下测速候选 Take(22) 被兜底占满，在线节点永不参与）；测速候选上限 22 → 30。A 的对应测试断言已同步更新。
 9. 待办 B 第 2 轮审查通过后采纳的建议（随 B 提交，第 3 轮复审确认）：白名单补 gist.githubusercontent.com 且用户直链在节点池加载前校验；API 返回资产须属于链接指向的仓库（防"换包"）；区分"API 不可达"与"tag 无附件/未发布 Release"文案；凭据问题统一包装为终态异常；解析阶段未知尺寸用存活节点报告值补全；DNS 并行加预算；Dns.GetHostAddresses 的 ArgumentException 纳入容忍。未采纳项：无。
-10. 待办 B 第 3 轮审查通过后的建议（B 审查轮数已满，转入待办 C 处理）：直连 404 时"全部镜像均不可达"文案应改为"不可达或仓库不存在"；EnsureOwnedAssetUrl 在显式 tag 时应追加 /releases/download/{tag}/ 前缀校验（防镜像换成同仓库其他版本）；在线节点超过 30 时兜底永不进测速（合并时应截断在线列表）；SHA256SUMS 应直连优先（经镜像抓取时镜像可自供 digest，校验通过成虚假保证）；补尺寸补全与 DNS 预算超时/取消/顺序用例；修正测试注释"解析阶段未知"。
+10. 待办 B 第 3 轮审查通过后的建议：已全部随待办 C 处理——直连 404 文案改为"不可达或仓库不存在"；EnsureOwnedAssetUrl 在显式 tag 时追加 /releases/download/{tag}/ 前缀校验；节点池合并时在线节点截断 20（兜底能进测速候选）；SHA256SUMS 改官方直连优先；补尺寸补全、显式 tag 换包拒绝、DNS 预算超时/取消/进度回调用例。
+11. GitHub 解析/测速不注册到 BackgroundTaskHost：它是全应用独占宿主（烧录/打包/授权等互斥），而下载按设计可与这些任务并行、现有清单加载也未注册；解析期间仅禁用下载页"添加下载"按钮。
+12. 待办 C 验证记录（2026-12-15）：真实公网联调（DLTOOLS_GITHUB_INTEGRATION=1）对 BurntSushi/ripgrep 的 releases/latest 页全程 15 秒通过——解析出 ripgrep-16.0.0-x86_64-pc-windows-gnu.zip（1858622 字节，API digest 提供 SHA-256），31 个候选探活 13 个存活且尺寸一致（在线节点与兜底均参与，官方直连在本机网络下不通被淘汰），文件小于 2MiB 按设计跳过稳态测速，引擎下载完成且 SHA-256 校验通过；证据 TestResults/高速下载-GitHub加速-*.json。UI 冒烟（DLTOOLS_DOWNLOAD_UI=1）真实构造主窗口通过：开关渲染、与 ViewModel 双向绑定、解析中按钮禁用；截图 docs/images/download-github-accel-1280.png 与 download-github-accel-resolving-1280.png（截图时左侧导航胶囊处于切页动画中途，属既有导航动画的截图时机，非本功能范围）。
+13. 待办 C 第 1 轮审查通过后采纳的建议（随 C 提交，第 2 轮复审确认）：tag 归属校验改为直接拼接（tag 取自 AbsolutePath 已是编码形式，二次转义会误拒含 "+" 的 tag）并补用例；完成提示改读最终生效的 ExpectedSha256（手填校验值不再误报"无官方校验值"）；"可关闭加速改用直连"提示仅对连接类失败显示；代理设置保存后重建加速服务（解析与测速同引擎一样用新代理）；新增 THIRD-PARTY-NOTICES.md 保留上游 MIT 完整许可文本；README 验证表数字更正。未采纳项：无。
+14. 待办 C 第 2 轮复审（2026-12-17 重跑）通过后采纳的建议（随 C 提交，第 3 轮复审确认）：tag 归属校验两侧先还原再比对（GitHub 对含 "+" 的 tag 实际输出 %2B，手敲 "+" 的链接原样保留，精确比对会误拒）并补三种组合用例；解析失败时回填链接便于修改重试；去掉"关闭加速改用直连"提示（探活候选始终含直连，走到失败说明直连同样不可用）；日志风险条目重排、过期描述更新。含 "/" 的 tag 只取首段属既有限制，留档为已知风险 21。未采纳项：无。
+15. 待办 C 第 3 轮（终轮）审查通过后的建议（审查轮数已满，作为非阻塞后续项未实施）：资产归属比对建议 owner/repo 段忽略大小写、tag 段区分大小写并拒绝还原后含 "."/".." 段（当前整段忽略大小写：git tag 大小写敏感，恶意镜像理论上可用同仓库仅大小写不同的 tag 过检）；失败回填建议仅当输入框为空时回填（解析期间输入框可编辑，回填会覆盖用户新粘贴的链接）；校验文件归属校验未传 tag（他 tag 的 SHA256SUMS 只会导致校验失败，fail-closed，优先级低）。
+16. MIT"随副本附带"对二进制分发尚未闭环：THIRD-PARTY-NOTICES.md 目前仅在仓库内，打包/安装器脚本未把它随发布产物附带，留待后续在打包流程中加入。
 
 ---
 
 ## 更新记录
+
+### 2026年12月17日（更新3）
+
+**更新内容**
+
+待办 C：下载页接入 GitHub 镜像加速，处理 B 审查遗留项，完成文档。回填待办 B 提交哈希 6c8a0c7。
+
+- 接线（DownloadViewModel / DownloadPage.xaml）：粘贴 GitHub 链接且"GitHub 链接自动走公共镜像加速"开启（默认开）时，同步校验输入后在后台解析与测速，期间"添加下载"禁用并显示阶段进度（加载节点池 / 解析 Release / 测速 N 个节点），输入框立即清空；完成后入队并提示资产名、选中节点与是否校验；失败回填链接便于修改重试。非 GitHub 链接或开关关闭走原同步路径。代理设置保存后重建加速服务。页面新增开关与第三方代理风险提示。
+- B 遗留小修：直连 404 文案改为"不可达或仓库不存在"；资产归属校验（显式 tag 须是该 tag 的附件，两侧还原后比对，"+" 与 %2B 均可）；在线节点截断 20；SHA256SUMS 官方直连优先。
+- GitHubUrlParser：Windows 保留设备名与尾部点/空格清洗；右括号落单才视为句子标点。
+- 文档：README 功能表/使用说明/目录注释/验证表；THIRD-PARTY-NOTICES.md 保留上游 MIT 完整许可文本。
+- 测试：DownloadViewModelTests 新增 4 例（异步入队并校验选项、开关关闭走原路径、含凭据链接报错并回填、不可达报错并恢复按钮）；服务/解析器/节点池用例补强；新增门控的真实公网联调与 UI 冒烟测试。
+
+审查共 3 轮均通过：第 1 轮后修复 tag 含 "+" 被误拒、校验提示误报、代理设置固化等；第 2 轮（12-17 重跑，首次执行因会话中断未产出结论）后修复 %2B 与 "+" 的还原比对（实现中一度出现"算了还原值却比对原值"的疏漏，经诊断用例定位后修正）、失败回填、去掉误导性的直连提示；第 3 轮终审通过，其 3 条建议作为非阻塞后续项记入"其他"第 15 条。
+
+验证（12-17）：构建 0 警告 0 错误；GitHub 加速相关 211 例连跑 3 轮全绿；全量默认套件 745 通过/46 跳过/0 失败（既有 IpPurityRunnerTests 偶发抖动已对 main 基线对照确证无关）；下载引擎核心零改动。真实公网联调与 UI 冒烟结果见"其他"第 12 条。
+
+**涉及位置**
+
+- 烧录上位机程序/ViewModels/DownloadViewModel.cs（AddDownload、StartGitHubDownload、ResolveGitHubAsync、CreateGitHubAccel）
+- 烧录上位机程序/Pages/DownloadPage.xaml
+- 烧录上位机程序/Services/Downloads/GitHubAccelService.cs（PlanAsync/ProbeAsync 进度回调、EnsureOwnedAssetUrl、FilterSafeMirrorsAsync）
+- 烧录上位机程序/Services/Downloads/GitHubMirrorPool.cs（LoadAsync 在线优先并截断 20）
+- 烧录上位机程序/Services/Downloads/GitHubUrlParser.cs（SanitizeFileName、CleanInputUrl）
+- README.md、THIRD-PARTY-NOTICES.md
+- tests/DLTools.Tests/DownloadViewModelTests.cs、DownloadPageScreenshotTests.cs、DownloadGitHubIntegrationTests.cs、GitHubIntegrationFactAttribute.cs
+- docs/images/download-github-accel-1280.png、download-github-accel-resolving-1280.png
+
+**对应待办**
+
+- C
+
+**审查结果**
+
+通过（第 3 轮）
+
+**Git Commit**
+
+feat(C): 下载页接入 GitHub 镜像加速并完成文档
 
 ### 2026年12月15日（更新2）
 
@@ -91,7 +142,7 @@
 
 **Git Commit**
 
-feat(B): 新增 GitHub 加速服务与两阶段稳态测速
+feat(B): 新增 GitHub 加速服务与两阶段稳态测速（6c8a0c7）
 
 ### 2026年12月15日（更新1）
 

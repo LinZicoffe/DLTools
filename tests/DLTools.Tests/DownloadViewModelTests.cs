@@ -1,4 +1,5 @@
 using System.IO;
+using System.Text;
 using System.Windows.Threading;
 using Xunit;
 using 烧录上位机程序.Models.Downloads;
@@ -202,6 +203,128 @@ public class DownloadViewModelTests : IDisposable
 
         gate.TrySetResult();
         await WaitForAsync(() => task.State == DownloadTaskState.Completed, "放行后下载完成");
+    });
+
+    private const string GitHubDigest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    private const string GitHubAssetUrl = "https://github.com/owner/repo/releases/download/v1/app.exe";
+
+    /// <summary>GitHub 加速服务假传输：API 返回带 digest 的 Release，资产直连可下，其余（代理节点）一律 500。</summary>
+    private GitHubAccelService CreateGitHubAccel(bool reachable = true)
+    {
+        var transport = new FakeDownloadTransport((request, _) =>
+        {
+            if (!reachable) return Task.FromResult(FakeDownloadTransport.Status(500));
+            if (request.Url.Contains("jsdelivr") || request.Url.Contains("github.io"))
+                return Task.FromResult(FakeDownloadTransport.OkFull(12, Encoding.UTF8.GetBytes("""{"nodes":[]}"""), "application/json"));
+            if (request.Url.Contains("/releases/latest"))
+                return Task.FromResult(FakeDownloadTransport.OkFull(0, Encoding.UTF8.GetBytes(
+                    $$"""{"tag_name":"v1","assets":[{"name":"app.exe","size":524288,"browser_download_url":"{{GitHubAssetUrl}}","digest":"sha256:{{GitHubDigest}}"}]}"""),
+                    "application/json"));
+            if (request.Url == GitHubAssetUrl)
+                return Task.FromResult(FakeDownloadTransport.Partial(524288, request.RangeStart ?? 0,
+                    request.RangeEnd ?? 524287, TestData(64 * 1024)));
+            return Task.FromResult(FakeDownloadTransport.Status(500));
+        });
+        var pool = new GitHubMirrorPool(transport, Path.Combine(_workspace.Root, "gh-cache.json"), () => 1_000_000);
+        return new GitHubAccelService(transport, pool, () => 0, _ => []);
+    }
+
+    [Fact]
+    public Task AddDownload_GitHubReleasePage_ResolvesAndEnqueuesWithChecksum() => OnStaAsync(async () =>
+    {
+        var scheduler = CreateScheduler();
+        var vm = new DownloadViewModel(scheduler, Path.Combine(_workspace.Root, "settings.json"),
+            gitHubAccel: CreateGitHubAccel())
+        {
+            DownloadUrl = "https://github.com/owner/repo/releases/latest",
+            DestinationDirectory = Path.Combine(_workspace.Root, "out")
+        };
+        Directory.CreateDirectory(vm.DestinationDirectory);
+
+        vm.AddDownloadCommand.Execute(null);
+        Assert.True(vm.IsResolvingGitHub);                 // 解析期间按钮禁用
+        Assert.False(vm.AddDownloadCommand.CanExecute(null));
+        Assert.Empty(vm.DownloadUrl);                     // 立即清空防重复提交
+        Assert.Empty(scheduler.Tasks);
+
+        await WaitForAsync(() => scheduler.Tasks.Count == 1, "GitHub 解析完成后应入队");
+
+        var options = scheduler.Tasks[0].Options;
+        Assert.Equal(GitHubAssetUrl, options.Url);        // 代理节点全不可用时选官方直连
+        Assert.Equal(GitHubDigest, options.ExpectedSha256);
+        Assert.Equal("app.exe", options.FileNameOverride);
+        Assert.True(options.EnforcePublicHttps);
+        Assert.Equal(Path.GetFullPath(vm.DestinationDirectory), options.DestinationDirectory);
+        Assert.False(vm.IsResolvingGitHub);                // 解析结束后状态复位（URL 已清空，按钮随 CanExecute 规则禁用）
+        Assert.False(vm.AddDownloadCommand.CanExecute(null));
+        Assert.Contains("GitHub 加速", vm.StatusText);
+        await WaitForAsync(() => scheduler.Tasks[0].State is DownloadTaskState.Completed or DownloadTaskState.Failed,
+            "任务应进入终态后再释放工作区"); // 假 digest 会使校验失败，这里只关心已入队
+    });
+
+    [Fact]
+    public Task AddDownload_GitHubLinkWithAccelDisabled_UsesPlainPath() => OnStaAsync(async () =>
+    {
+        var scheduler = CreateScheduler();
+        var vm = new DownloadViewModel(scheduler, Path.Combine(_workspace.Root, "settings.json"),
+            gitHubAccel: CreateGitHubAccel())
+        {
+            DownloadUrl = GitHubAssetUrl,
+            DestinationDirectory = Path.Combine(_workspace.Root, "out"),
+            GitHubAccelEnabled = false
+        };
+        Directory.CreateDirectory(vm.DestinationDirectory);
+
+        vm.AddDownloadCommand.Execute(null);
+
+        var options = Assert.Single(scheduler.Tasks).Options;
+        Assert.Equal(GitHubAssetUrl, options.Url);        // 不解析、不换节点
+        Assert.Equal("", options.ExpectedSha256);
+        Assert.False(vm.IsResolvingGitHub);
+        await WaitForAsync(() => scheduler.Tasks[0].State == DownloadTaskState.Completed, "下载应完成");
+    });
+
+    [Fact]
+    public Task AddDownload_GitHubLinkWithToken_ShowsCredentialErrorAndKeepsQueueEmpty() => OnStaAsync(async () =>
+    {
+        var scheduler = CreateScheduler();
+        var vm = new DownloadViewModel(scheduler, Path.Combine(_workspace.Root, "settings.json"),
+            gitHubAccel: CreateGitHubAccel())
+        {
+            DownloadUrl = "https://raw.githubusercontent.com/o/r/main/f.bin?token=secret",
+            DestinationDirectory = Path.Combine(_workspace.Root, "out")
+        };
+        Directory.CreateDirectory(vm.DestinationDirectory);
+
+        vm.AddDownloadCommand.Execute(null);
+        await WaitForAsync(() => !vm.IsResolvingGitHub, "凭据拦截应立即结束解析");
+
+        Assert.Empty(scheduler.Tasks);
+        Assert.Contains("凭据", vm.StatusText);
+        Assert.Contains("GitHub 加速失败", vm.StatusText);
+        Assert.Equal("https://raw.githubusercontent.com/o/r/main/f.bin?token=secret", vm.DownloadUrl); // 失败回填便于修改
+    });
+
+    [Fact]
+    public Task AddDownload_GitHubUnreachable_ShowsFailureAndReenablesButton() => OnStaAsync(async () =>
+    {
+        var scheduler = CreateScheduler();
+        var vm = new DownloadViewModel(scheduler, Path.Combine(_workspace.Root, "settings.json"),
+            gitHubAccel: CreateGitHubAccel(reachable: false))
+        {
+            DownloadUrl = "https://github.com/owner/repo/releases/latest",
+            DestinationDirectory = Path.Combine(_workspace.Root, "out")
+        };
+        Directory.CreateDirectory(vm.DestinationDirectory);
+
+        vm.AddDownloadCommand.Execute(null);
+        await WaitForAsync(() => !vm.IsResolvingGitHub, "失败后应结束解析");
+
+        Assert.Empty(scheduler.Tasks);
+        Assert.Contains("GitHub 加速失败", vm.StatusText);
+        Assert.Contains("不可达", vm.StatusText);
+        Assert.Equal("https://github.com/owner/repo/releases/latest", vm.DownloadUrl); // 失败回填
+        Assert.True(vm.AddDownloadCommand.CanExecute(null));                           // 回填后可直接重试，解析状态不再阻塞
     });
 
     private static async Task WaitForAsync(Func<bool> condition, string hint)

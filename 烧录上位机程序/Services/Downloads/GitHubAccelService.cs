@@ -63,15 +63,17 @@ public sealed partial class GitHubAccelService
     private readonly GitHubMirrorPool _pool;
     private readonly Func<long> _clockMs;
     private readonly Func<string, IPAddress[]?> _resolveHost;
+    private readonly TimeSpan _dnsBudget;
 
     public GitHubAccelService(IDownloadTransport transport, GitHubMirrorPool? pool = null, Func<long>? clockMs = null,
-        Func<string, IPAddress[]?>? resolveHost = null)
+        Func<string, IPAddress[]?>? resolveHost = null, TimeSpan? dnsBudget = null)
     {
         ArgumentNullException.ThrowIfNull(transport);
         _transport = transport;
         _pool = pool ?? new GitHubMirrorPool(transport);
         _clockMs = clockMs ?? (static () => Environment.TickCount64);
         _resolveHost = resolveHost ?? ResolveHost;
+        _dnsBudget = dnsBudget ?? DefaultDnsBudget;
     }
 
     private static IPAddress[] ResolveHost(string host)
@@ -80,9 +82,11 @@ public sealed partial class GitHubAccelService
         catch (Exception error) when (error is SocketException or ArgumentException) { return []; }
     }
 
-    /// <summary>一站式：识别链接 → 载入节点池 → 解析资产 → 测速 → 组装下载选项。userSha256 非空时优先于资产自带校验值。</summary>
+    /// <summary>一站式：识别链接 → 载入节点池 → 解析资产 → 测速 → 组装下载选项。userSha256 非空时优先于资产自带校验值。
+    /// report 在各阶段开始时收到进度说明（可能来自线程池线程，调用方自行切回 UI 线程）。</summary>
     public async Task<GitHubAccelPlan> PlanAsync(string rawInput, string destinationDirectory, int? connections = null,
-        long? maxRateKBps = null, bool startPaused = false, string? userSha256 = null, CancellationToken cancellationToken = default)
+        long? maxRateKBps = null, bool startPaused = false, string? userSha256 = null, Action<string>? report = null,
+        CancellationToken cancellationToken = default)
     {
         var link = GitHubUrlParser.Parse(rawInput);
         if (link.Kind is GitHubLinkKind.Empty or GitHubLinkKind.Invalid || !link.IsGitHub)
@@ -90,9 +94,11 @@ public sealed partial class GitHubAccelService
         NormalizeUserSha256(userSha256); // 输入错误先于任何网络请求报出
         if (link.Kind == GitHubLinkKind.DirectFile) EnsureGitHubAssetUrl(link.Url); // 用户直链先校验，再去等节点池网络
 
+        report?.Invoke("正在加载 GitHub 镜像节点池…");
         var mirrors = await _pool.LoadAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+        report?.Invoke("正在解析 GitHub 链接（经 API 镜像查询 Release 信息）…");
         var asset = await ResolveAsync(link, mirrors, cancellationToken).ConfigureAwait(false);
-        var ranked = await ProbeAsync(asset.Url, mirrors, cancellationToken).ConfigureAwait(false);
+        var ranked = await ProbeAsync(asset.Url, mirrors, cancellationToken, report).ConfigureAwait(false);
         // 解析阶段未知尺寸时用存活节点报告的尺寸补全（存活者已通过多数表决，取任一非零报告即可）
         var measuredSize = ranked.FirstOrDefault(item => item.TotalSize > 0)?.TotalSize ?? 0;
         if (asset.Size == 0 && measuredSize > 0) asset = asset with { Size = measuredSize };
@@ -157,7 +163,7 @@ public sealed partial class GitHubAccelService
         if (release is not null && release.Assets.Count > 0)
         {
             var picked = PickAsset(release.Assets);
-            EnsureOwnedAssetUrl(picked.DownloadUrl, link.Owner, link.Repo);
+            EnsureOwnedAssetUrl(picked.DownloadUrl, link.Owner, link.Repo, link.Tag);
             var digest = picked.Digest.Length == 64 ? picked.Digest
                 : await FetchChecksumFileAsync(release.Assets, picked.Name, link.Owner, link.Repo, mirrors, cancellationToken).ConfigureAwait(false);
             return new GitHubAsset(picked.DownloadUrl, picked.Name, picked.Size, digest);
@@ -174,7 +180,7 @@ public sealed partial class GitHubAccelService
         // Release 页：区分"API 不可达"（网络故障）与"仓库可达但没有资产"，避免网络问题被报成未发布 Release
         using var reachability = await _pool.FetchApiAsync($"/repos/{link.Owner}/{link.Repo}", cancellationToken).ConfigureAwait(false);
         if (reachability is null)
-            throw new DownloadTransportException("GitHub API 全部镜像均不可达，请检查网络后重试。", terminal: true);
+            throw new DownloadTransportException("GitHub API 不可达或仓库不存在，请检查网络与链接后重试。", terminal: true);
         throw new DownloadTransportException(link.Tag.Length > 0
             ? $"指定的 tag（{link.Tag}）没有附件，请改用其他 tag 或源码压缩包链接。"
             : "该仓库未发布 Release，请改用仓库主页链接（自动下载源码 ZIP）。", terminal: true);
@@ -214,14 +220,19 @@ public sealed partial class GitHubAccelService
         catch (ArgumentException error) { throw new DownloadTransportException(error.Message, terminal: true); }
     }
 
-    /// <summary>API 镜像返回的资产须属于链接指向的仓库：只防 SSRF 不防"换包"——
-    /// 恶意镜像可把地址指向 GitHub 上任意他人文件并附真实 digest，直连下载校验必过。</summary>
-    internal static void EnsureOwnedAssetUrl(string url, string owner, string repo)
+    /// <summary>API 镜像返回的资产须属于链接指向的仓库（显式 tag 时还须是该 tag 的附件）：
+    /// 只防 SSRF 不防"换包"——恶意镜像可把地址指向 GitHub 上任意他人文件并附真实 digest，直连下载校验必过。</summary>
+    internal static void EnsureOwnedAssetUrl(string url, string owner, string repo, string tag = "")
     {
         EnsureGitHubAssetUrl(url);
-        var path = new Uri(url).AbsolutePath;
-        if (!path.StartsWith($"/{owner}/{repo}/releases/download/", StringComparison.OrdinalIgnoreCase))
-            throw new DownloadTransportException("解析出的下载地址不属于该仓库的 Release 资产，已拒绝访问。", terminal: true);
+        // 两侧都还原后再比对：GitHub 对含 "+" 的 tag 输出 %2B，而用户手敲 "+" 的链接在 AbsolutePath 中原样保留
+        var path = Uri.UnescapeDataString(new Uri(url).AbsolutePath);
+        var expectedPrefix = $"/{owner}/{repo}/releases/download/" + (tag.Length > 0 ? Uri.UnescapeDataString(tag) + "/" : "");
+        if (!path.StartsWith(expectedPrefix, StringComparison.OrdinalIgnoreCase))
+            throw new DownloadTransportException(
+                tag.Length > 0
+                    ? $"解析出的下载地址不属于该仓库 tag（{tag}）的 Release 资产，已拒绝访问。"
+                    : "解析出的下载地址不属于该仓库的 Release 资产，已拒绝访问。", terminal: true);
     }
 
     /// <summary>资产优选：剔除校验/签名文件，Windows 包优先（跨平台项目避免下到 Linux/macOS 包），同组取最大。
@@ -293,7 +304,8 @@ public sealed partial class GitHubAccelService
         try { EnsureOwnedAssetUrl(checksumAsset.DownloadUrl, owner, repo); }
         catch (DownloadTransportException) { return ""; } // 校验文件地址异常：不抓取，按无校验值处理
 
-        foreach (var mirror in mirrors.Take(4).Append(""))
+        // 官方直连优先：校验值经镜像抓取时镜像可自供 digest，"校验通过"就成了虚假保证
+        foreach (var mirror in Enumerable.Repeat("", 1).Concat(mirrors.Take(4)))
         {
             cancellationToken.ThrowIfCancellationRequested();
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -358,7 +370,7 @@ public sealed partial class GitHubAccelService
     /// 阶段 1：并发 64KiB 探活，淘汰失效节点与返回网页的错误页节点，并按探活耗时取低延迟前 10 名；
     /// 阶段 2：跳过 256KiB 慢启动预热测稳态吞吐。节点报告的文件大小做多数表决（平票偏直连），与众数不一致的节点剔除。</summary>
     public async Task<IReadOnlyList<GitHubCandidate>> ProbeAsync(string assetUrl, IReadOnlyList<string> mirrors,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, Action<string>? report = null)
     {
         var hashIndex = assetUrl.IndexOf('#');
         if (hashIndex >= 0) assetUrl = assetUrl[..hashIndex]; // 片段拼进代理 URL 会被截断，先剥掉
@@ -367,6 +379,7 @@ public sealed partial class GitHubAccelService
         // 候选上限 30：节点池在线节点（≤20）在前、兜底在后，保证在线节点全部进入测速
         var candidates = new List<string> { "" };
         candidates.AddRange(await FilterSafeMirrorsAsync(mirrors.Take(30), cancellationToken).ConfigureAwait(false));
+        report?.Invoke($"正在测速 {candidates.Count} 个节点（探活 + 稳态吞吐）…");
 
         var alive = new System.Collections.Concurrent.ConcurrentBag<GitHubCandidate>();
         using (var gate = new SemaphoreSlim(Math.Min(ProbeConcurrency, candidates.Count)))
@@ -411,7 +424,7 @@ public sealed partial class GitHubAccelService
     private static List<GitHubCandidate> Rank(IEnumerable<GitHubCandidate> items) =>
         items.OrderByDescending(item => item.SteadyMeasured).ThenByDescending(item => item.SpeedBps).ToList();
 
-    private static readonly TimeSpan DnsBudget = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan DefaultDnsBudget = TimeSpan.FromSeconds(10);
 
     /// <summary>节点准入 + 域名解析后的公网校验，保持传入顺序。准入只看节点本身（拼接 URL 带资产查询串会被
     /// "无查询串"规则误拒）。DNS 解析同步阻塞且不可取消：并行执行并设整体预算，预算内未完成的节点本次不参与。</summary>
@@ -420,7 +433,7 @@ public sealed partial class GitHubAccelService
         var admitted = mirrors.Where(GitHubMirrorPool.IsAcceptableNode).ToArray();
         var checks = admitted.Select(mirror => Task.Run(
             () => (Mirror: mirror, Safe: IsSafeResolvedHost(new Uri(mirror).IdnHost)), cancellationToken)).ToArray();
-        await Task.WhenAny(Task.WhenAll(checks), Task.Delay(DnsBudget, cancellationToken)).ConfigureAwait(false);
+        await Task.WhenAny(Task.WhenAll(checks), Task.Delay(_dnsBudget, cancellationToken)).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
         return checks.Where(task => task.IsCompletedSuccessfully && task.Result.Safe).Select(task => task.Result.Mirror).ToArray();
     }
