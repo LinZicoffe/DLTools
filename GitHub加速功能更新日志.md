@@ -20,6 +20,7 @@
 | A | 移植 GitHub 链接识别器与镜像节点池（内置兜底 + MirrorHub 在线拉取 + 本地缓存），含单元测试 | Services/Downloads/GitHubUrlParser.cs、GitHubMirrorPool.cs；tests/DLTools.Tests/GitHubUrlParserTests.cs、GitHubMirrorPoolTests.cs | 已完成 |
 | B | GitHub 解析与两阶段稳态测速服务：API 镜像取 repo/Release 信息、64KB 探活 + 前 10 稳态测速、尺寸多数表决、校验值来源优先级（用户手填 > API 原生 asset.digest > SHA256SUMS.txt）、跨平台资产优选 Windows x64、含凭据 URL 拒走代理、候选地址首跳前的公网校验（须兼容 fake-IP DNS 环境，并处理既有 DownloadUrlGuard 的 IdnHost 差异），产出排序后的 DownloadOptions，含单元测试 | Services/Downloads/GitHubAccelService.cs、DownloadUrlGuard.cs（EnsureManifestUrl）；tests/DLTools.Tests/GitHubAccelServiceTests.cs、DownloadUrlGuardTests.cs | 已完成 |
 | C | 下载页接线：GitHub 链接自动识别、加速开关、后台线程解析/测速与进度提示、异步入队；异常契约（ArgumentException 与终态 DownloadTransportException 同时捕获）；B 审查遗留小修（直连 404 文案、tag 归属校验、在线节点截断、SHA256SUMS 直连优先、尺寸补全与 DNS 预算用例）；文件名保留名/TrimEnd(')') 兜底；构建/测试/UI 验证；README 与 docs 记录（含 MIT 来源与版权声明） | ViewModels/DownloadViewModel.cs（AddDownload、StartGitHubDownload、ResolveGitHubAsync、CreateGitHubAccel）、Pages/DownloadPage.xaml、GitHubAccelService.cs、GitHubMirrorPool.cs、GitHubUrlParser.cs、README.md、THIRD-PARTY-NOTICES.md；tests/DLTools.Tests/DownloadViewModelTests.cs、DownloadPageScreenshotTests.cs、DownloadGitHubIntegrationTests.cs；docs/images/download-github-accel-*.png | 已完成 |
+| R1 | 最终综合审查建议返工：文件名 URL 解码（含空格/非 ASCII 的附件不再落盘为 %20 且不丢校验值）；源码 zip 分支名校验（拒绝路径穿越与查询/片段字符并复核路径前缀）；SHA256SUMS 抓取改用通过准入与公网校验的节点；http 的 GitHub 链接不走加速 | Services/Downloads/GitHubUrlParser.cs（SanitizeFileName、Parse）、GitHubAccelService.cs（BuildSourceZipUrl、FetchChecksumFileAsync）；tests/DLTools.Tests/GitHubUrlParserTests.cs、GitHubAccelServiceTests.cs | 已完成 |
 
 ## 已知风险
 
@@ -45,6 +46,7 @@
 20. 真实联调用例断言各存活节点 TotalSize 与资产尺寸一致，若某节点返回无 Content-Length 的 200 会误报；仅门控运行，影响有限。
 21. 含 "/" 的 tag（如 release/1.0）：GitHubUrlParser 对 Release 页只取首段（parts[4]），会查错 tag 并报"没有附件"；附件直链取不到 digest（仍可下载）。属链接识别的既有限制，此类 tag 请改用附件直链或关闭加速。
 22. 解析中截图 download-github-accel-resolving-1280.png 由 UI 冒烟测试手工置位，输入框仍显示链接，与真实流程"立即清空"不符，仅证据口径问题。
+23. 全量套件并行负载高时，DownloadViewModelTests.AddDownload_GitHubReleasePage_ResolvesAndEnqueuesWithChecksum 偶发失败 1 次（未捕获错误信息，同批次 IpPurityRunnerTests 抖动也集中出现）；该用例单跑约 150ms 通过，后续全量复跑全绿，暂按负载抖动留档。
 
 ## 其他
 
@@ -64,10 +66,47 @@
 14. 待办 C 第 2 轮复审（2026-12-17 重跑）通过后采纳的建议（随 C 提交，第 3 轮复审确认）：tag 归属校验两侧先还原再比对（GitHub 对含 "+" 的 tag 实际输出 %2B，手敲 "+" 的链接原样保留，精确比对会误拒）并补三种组合用例；解析失败时回填链接便于修改重试；去掉"关闭加速改用直连"提示（探活候选始终含直连，走到失败说明直连同样不可用）；日志风险条目重排、过期描述更新。含 "/" 的 tag 只取首段属既有限制，留档为已知风险 21。未采纳项：无。
 15. 待办 C 第 3 轮（终轮）审查通过后的建议（审查轮数已满，作为非阻塞后续项未实施）：资产归属比对建议 owner/repo 段忽略大小写、tag 段区分大小写并拒绝还原后含 "."/".." 段（当前整段忽略大小写：git tag 大小写敏感，恶意镜像理论上可用同仓库仅大小写不同的 tag 过检）；失败回填建议仅当输入框为空时回填（解析期间输入框可编辑，回填会覆盖用户新粘贴的链接）；校验文件归属校验未传 tag（他 tag 的 SHA256SUMS 只会导致校验失败，fail-closed，优先级低）。
 16. MIT"随副本附带"对二进制分发尚未闭环：THIRD-PARTY-NOTICES.md 目前仅在仓库内，打包/安装器脚本未把它随发布产物附带，留待后续在打包流程中加入。
+17. 最终综合审查（合并需求/架构/风险测试，2026-12-17）通过，无阻塞；其 4 条非阻塞建议作为 R1 返工处理：文件名 URL 解码、源码 zip 分支名校验、校验文件抓取改用安全节点、http 的 GitHub 链接不走加速。未采纳项：解析器支持的"owner/repo 简写、整句文本提取"从下载页 UI 不可达（AddDownload 先对整串做 http/https 校验），README 未声称支持，保留为服务层能力；tag 比对大小写与回填条件同"其他"15，未实施。
+18. R1 审查通过后的建议（非阻塞，未实施）：为"私网节点不收 SHA256SUMS 请求"补专属用例（现有校验文件用例传空节点列表，未触达该路径，Reviewer 实测行为正确）；http 链接用例补 Kind 与 FileName 断言；BuildSourceZipUrl 补 "..%2F..%2Fother" 用例，并修正 /tree/ 含编码斜杠的分支被拒时的文案（GitHub 不产出此类链接）；分支名追加控制字符拒绝（"main\nx" 现可通过，最终 404 无危害）；SanitizeFileName 词干加 TrimEnd(' ')（"CON%20.txt" 解码为 "CON .txt" 未命中保留设备名，目前靠引擎的文件名兜底落盘为 "_CON .txt"）。风险 11/16 的最坏耗时未计入校验文件抓取前的第二次 DNS 轮（最多再 10 秒）。
 
 ---
 
 ## 更新记录
+
+### 2026年12月17日（更新4）
+
+**更新内容**
+
+返工待办 R1：落实最终综合审查的 4 条非阻塞建议。回填待办 C 提交哈希 01c7b18。
+
+- 文件名 URL 解码：含空格/非 ASCII 的附件不再落盘为 "My%20App.zip"，按文件名比对 API 校验值不再失配。
+- 源码 zip 分支名校验：分支名来自不可信的 API 镜像，拒绝路径穿越与查询/片段/反斜杠/空格/百分号，并复核拼接后的路径仍在目标仓库的 archive 下。
+- SHA256SUMS 抓取改用通过准入与公网校验的节点（这些首跳请求不经传输层首跳校验）。
+- http 的 GitHub 链接不走加速，按普通直链处理（引擎跟随 301），不再在加速路径被 https 要求终态拒绝。
+- 新增用例 12 例（文件名解码、http 链接形态、分支名合法/非法形态、API 返回非法默认分支被终态拒绝）。
+
+最终综合审查（合并需求完整性/架构/风险测试）于本轮之前通过，无阻塞；R1 专项审查通过，无阻塞，其建议记入"其他"第 18 条。
+
+验证（12-17）：构建 0 警告 0 错误；GitHub 加速相关 223 例连跑 3 轮全绿；全量默认套件 757 通过/46 跳过/0 失败可复现，但并行负载高时不稳定——多轮中出现 1–2 例失败，捕获到的均为既有 IpPurityRunnerTests 抖动（已对 main 基线对照确证无关），另有一条 VM 用例偶发 1 次（风险 23）。下载引擎核心零改动。
+
+**涉及位置**
+
+- 烧录上位机程序/Services/Downloads/GitHubUrlParser.cs（SanitizeFileName、Parse 的 acceleratable 判定）
+- 烧录上位机程序/Services/Downloads/GitHubAccelService.cs（BuildSourceZipUrl、FetchChecksumFileAsync、ResolveAsync 源码 zip 分支）
+- tests/DLTools.Tests/GitHubUrlParserTests.cs、GitHubAccelServiceTests.cs
+- README.md（验证表数字与日期）
+
+**对应待办**
+
+- R1
+
+**审查结果**
+
+通过（第 1 轮）
+
+**Git Commit**
+
+feat(R1): 落实 GitHub 加速最终审查建议
 
 ### 2026年12月17日（更新3）
 
@@ -106,7 +145,7 @@
 
 **Git Commit**
 
-feat(C): 下载页接入 GitHub 镜像加速并完成文档
+feat(C): 下载页接入 GitHub 镜像加速并完成文档（01c7b18）
 
 ### 2026年12月15日（更新2）
 

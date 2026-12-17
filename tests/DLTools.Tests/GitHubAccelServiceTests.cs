@@ -241,6 +241,37 @@ public class GitHubAccelServiceTests : IDisposable
         Assert.Equal("", asset.Sha256);
     }
 
+    [Theory]
+    [InlineData("main", "https://github.com/owner/repo/archive/refs/heads/main.zip")]
+    [InlineData("release/1.0", "https://github.com/owner/repo/archive/refs/heads/release/1.0.zip")]
+    [InlineData("", null)]
+    [InlineData("..", null)]
+    [InlineData("../other/archive/refs/heads/main", null)]   // 路径穿越：可能落到别的仓库的 archive
+    [InlineData("main?x=1", null)]
+    [InlineData("main#frag", null)]
+    public void BuildSourceZipUrl_RejectsUnsafeBranchNames(string branch, string? expectedUrl)
+    {
+        var asset = GitHubAccelService.BuildSourceZipUrl("owner", "repo", branch);
+        Assert.Equal(expectedUrl, asset?.Url);
+    }
+
+    [Fact]
+    public async Task Resolve_ApiMirrorReturningUnsafeDefaultBranch_IsRejectedTerminally()
+    {
+        var transport = new FakeDownloadTransport((request, _) => Task.FromResult(
+            request.Url.EndsWith("/repos/owner/repo")
+                ? Json("""{"default_branch":"../../attacker/other/archive/refs/heads/main"}""")
+                : NotFound()));
+        var service = new GitHubAccelService(transport,
+            new GitHubMirrorPool(transport, Path.Combine(_workspace.Root, "cache.json"), () => 1_000_000), Clock, _ => []);
+
+        var error = await Assert.ThrowsAsync<DownloadTransportException>(() => service.ResolveAsync(
+            GitHubUrlParser.Parse("https://github.com/owner/repo"), []));
+
+        Assert.True(error.Terminal);
+        Assert.DoesNotContain(transport.SnapshotRequests(), request => request.Url.Contains("/archive/")); // 没有发出源码 zip 请求
+    }
+
     [Fact]
     public async Task Resolve_ReleaseAssetDirectLink_FindsDigestByFileName()
     {

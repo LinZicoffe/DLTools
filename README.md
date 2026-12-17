@@ -293,7 +293,7 @@ J-Link DLL可放在EXE旁，也支持SEGGER安装目录、IAR捆绑目录和PATH
 | 2026-11-21 高速下载二轮审查修复 | 用户要求再次开启多 agent 审查，5 维独立复审确认终审结论，修复 3×P1+2×P2（弱 ETag 禁入 If-Range 并退出续传验证器/Last-Modified 双侧判定/SendAsync 响应头超时 60s/finally 落盘防护/journal 持久化非致命化），新增 4 用例：全仓 537 通过/0 失败/44 跳过，门控 556/25/0（含真实回环头挂起超时恢复用例）；遗留 P2/P3 五条已登记功能日志，2026-11-21 随分支一并合入 `main` |
 | 2026-11-21 导航液态玻璃选中胶囊 | 左侧导航改造为 StackPanel + 纯视觉胶囊层（不参与命中测试、不改 ViewModel 与页面、不新增 NuGet 依赖）：切页时 460ms BackEase 滑动 + 纵向拉伸回弹（1→1.24→0.96→1），启动与窗口缩放无动画落位；外观全部资源化（DynamicResource）便于整键换肤。Release 构建零警告零错误；UIA 实机验证浅/深主题启动落位、动画中途拉伸帧、落定对齐、缩放校正与页面布局无回归；用户实测确认 |
 | 2026-11-25 IP 纯净度 | 自 `feature/ip-purity-check` 合入 `main`：Release 构建零警告零错误；排除实网项后 600 通过、0 失败、44 跳过。实网检测 1 次通过。窗口截图见 `docs/images/ip-purity-*.png`。用户简单测试确认符合要求 |
-| 2026-12-15 GitHub 加速 | 于 `feature/github-accel` 开发（A/B/C 各经独立审查）：Release 构建零警告零错误，全仓 745 通过/0 失败/46 跳过（GitHub 加速相关 211 例含 ViewModel 接线）；移植 MIT 项目 github-fast-download 并加固（节点准入按 IdnHost 判定、首跳白名单与仓库归属校验、fake-IP 兼容）。真实公网联调：ripgrep Release 页 15 秒完成解析、31 节点探活、下载与 SHA-256 校验；下载页 UI 冒烟截图 `docs/images/download-github-accel-*.png`。尚未合入 `main`，待用户验收 |
+| 2026-12-17 GitHub 加速 | 于 `feature/github-accel` 开发并经最终综合审查（A/B/C 各经独立审查 + R1 返工）：Release 构建零警告零错误，全仓 757 通过/0 失败/46 跳过可复现（GitHub 加速相关 223 例含 ViewModel 接线；并行负载高时既有 IpPurityRunnerTests 偶发时序抖动，与本功能无关）；移植 MIT 项目 github-fast-download 并加固（节点准入按 IdnHost 判定、首跳白名单与仓库归属校验、fake-IP 兼容）。真实公网联调：ripgrep Release 页 15 秒完成解析、31 节点探活、下载与 SHA-256 校验；下载页 UI 冒烟截图 `docs/images/download-github-accel-*.png`。尚未合入 `main`，待用户验收 |
 
 干净目标机运行时安装、异机授权恢复、重装恢复、真实断电、150% DPI，以及硬件取消/忙碌关窗等完整烧录回归仍待现场验收；2026-11-11 烧录页 MVVM 化改动了界面绑定（输入校验提示、按钮状态、阶段颜色、日志滚动），烧录页 UI 人工回归同样待补。高速下载与 C盘清理均以用户 2026-11-10 实测确认为准；IP 纯净度以用户 2026-11-25 简单测试确认为准。高速下载的公网大文件与自建清单联调细节、UI 截图（docs/images/download-ui.png），以及 C盘清理的 UI 截图与首次完整清理数字待补充记录。
 

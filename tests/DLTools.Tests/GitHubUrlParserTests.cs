@@ -125,6 +125,23 @@ public class GitHubUrlParserTests
         Assert.Equal("a.md", link.FileName);
     }
 
+    [Fact]
+    public void Parse_EncodedFileName_IsDecoded()
+    {
+        var link = GitHubUrlParser.Parse("https://raw.githubusercontent.com/o/r/main/My%20App%20Setup.zip");
+        Assert.Equal("My App Setup.zip", link.FileName); // 不落盘为 My%20App%20Setup.zip，按名比对校验值也不失配
+    }
+
+    [Theory]
+    [InlineData("http://github.com/owner/repo/releases/download/v1/a.zip")]
+    [InlineData("http://raw.githubusercontent.com/o/r/main/f.bin")]
+    [InlineData("http://github.com/owner/repo")]
+    public void Parse_HttpGitHubLinks_AreNotAccelerated(string url)
+    {
+        var link = GitHubUrlParser.Parse(url);
+        Assert.False(link.IsGitHub); // 按普通直链处理，不在加速路径被 https 要求终态拒绝
+    }
+
     [Theory]
     [InlineData("https://raw.githubusercontent.com/o/r/main/NUL.txt", "_NUL.txt")]
     [InlineData("https://raw.githubusercontent.com/o/r/main/CON", "_CON")]

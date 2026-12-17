@@ -172,10 +172,10 @@ public sealed partial class GitHubAccelService
         {
             var branch = link.Branch.Length > 0 ? link.Branch
                 : await FetchDefaultBranchAsync(link.Owner, link.Repo, cancellationToken).ConfigureAwait(false);
-            if (branch.Length > 0)
-                return new GitHubAsset($"https://github.com/{link.Owner}/{link.Repo}/archive/refs/heads/{branch}.zip",
-                    $"{link.Repo}-{branch}.zip", 0, "");
-            throw new DownloadTransportException("GitHub API 不可达或仓库不存在，请检查网络与链接后重试。", terminal: true);
+            var sourceZip = BuildSourceZipUrl(link.Owner, link.Repo, branch);
+            if (sourceZip is not null)
+                return sourceZip;
+            throw new DownloadTransportException("GitHub API 不可达、仓库不存在或返回了非法的默认分支名，请检查网络与链接后重试。", terminal: true);
         }
         // Release 页：区分"API 不可达"（网络故障）与"仓库可达但没有资产"，避免网络问题被报成未发布 Release
         using var reachability = await _pool.FetchApiAsync($"/repos/{link.Owner}/{link.Repo}", cancellationToken).ConfigureAwait(false);
@@ -184,6 +184,18 @@ public sealed partial class GitHubAccelService
         throw new DownloadTransportException(link.Tag.Length > 0
             ? $"指定的 tag（{link.Tag}）没有附件，请改用其他 tag 或源码压缩包链接。"
             : "该仓库未发布 Release，请改用仓库主页链接（自动下载源码 ZIP）。", terminal: true);
+    }
+
+    /// <summary>源码 zip 地址由分支名拼接而成，而分支名来自不可信的 API 镜像：拒绝含路径穿越与查询/片段字符的分支名，
+    /// 并复核最终路径仍落在目标仓库的 archive 下（Uri 会折叠字面 ".." 段，单靠字符串检查不够）。</summary>
+    internal static GitHubAsset? BuildSourceZipUrl(string owner, string repo, string branch)
+    {
+        if (branch.Length == 0 || branch.Contains("..") || branch.IndexOfAny(['?', '#', '\\', ' ', '%']) >= 0)
+            return null;
+        var url = $"https://github.com/{owner}/{repo}/archive/refs/heads/{branch}.zip";
+        if (!new Uri(url).AbsolutePath.StartsWith($"/{owner}/{repo}/archive/refs/heads/", StringComparison.Ordinal))
+            return null;
+        return new GitHubAsset(url, $"{repo}-{branch}.zip", 0, "");
     }
 
     /// <summary>含访问凭据的链接不得经第三方代理：代理会记录完整 URL。</summary>
@@ -304,8 +316,10 @@ public sealed partial class GitHubAccelService
         try { EnsureOwnedAssetUrl(checksumAsset.DownloadUrl, owner, repo); }
         catch (DownloadTransportException) { return ""; } // 校验文件地址异常：不抓取，按无校验值处理
 
-        // 官方直连优先：校验值经镜像抓取时镜像可自供 digest，"校验通过"就成了虚假保证
-        foreach (var mirror in Enumerable.Repeat("", 1).Concat(mirrors.Take(4)))
+        // 官方直连优先：校验值经镜像抓取时镜像可自供 digest，"校验通过"就成了虚假保证。
+        // 镜像须经与测速相同的准入 + 公网校验：这些首跳请求同样不经传输层首跳校验
+        var safeMirrors = await FilterSafeMirrorsAsync(mirrors.Take(8), cancellationToken).ConfigureAwait(false);
+        foreach (var mirror in Enumerable.Repeat("", 1).Concat(safeMirrors.Take(4)))
         {
             cancellationToken.ThrowIfCancellationRequested();
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);

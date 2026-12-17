@@ -64,13 +64,16 @@ public static partial class GitHubUrlParser
         var host = uri.Host.ToLowerInvariant();
         var parts = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
 
-        if (DirectGitHubHosts.Contains(host))
+        // 仅 https 链接走加速：http:// 的 GitHub 链接按普通直链处理（引擎跟随 301），不在加速路径被 https 要求终态拒绝
+        var acceleratable = uri.Scheme == Uri.UriSchemeHttps;
+
+        if (acceleratable && DirectGitHubHosts.Contains(host))
         {
             var fileName = SanitizeFileName(parts.Length > 0 ? parts[^1] : "github_file");
             return new GitHubLink(GitHubLinkKind.DirectFile, url, FileName: fileName, IsGitHub: true);
         }
 
-        if (host is "github.com" or "www.github.com" && parts.Length >= 2)
+        if (acceleratable && host is "github.com" or "www.github.com" && parts.Length >= 2)
         {
             var owner = parts[0];
             var repoRaw = parts[1];
@@ -132,11 +135,12 @@ public static partial class GitHubUrlParser
         "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
     };
 
-    /// <summary>非法字符替换为下划线；Windows 不允许以点/空格结尾，"."/".." 与保留设备名（CON、NUL、COM1…）不能直接做文件名。</summary>
+    /// <summary>非法字符替换为下划线；Windows 不允许以点/空格结尾，"."/".." 与保留设备名（CON、NUL、COM1…）不能直接做文件名。
+    /// 输入是 URL 路径段（已编码），先还原：否则含空格的附件落盘为 "My%20App.zip"，且按名比对校验值会失配。</summary>
     private static string SanitizeFileName(string name)
     {
         var invalid = Path.GetInvalidFileNameChars();
-        var cleaned = new string(name.Select(c => invalid.Contains(c) ? '_' : c).ToArray()).Trim().TrimEnd('.', ' ');
+        var cleaned = new string(Uri.UnescapeDataString(name).Select(c => invalid.Contains(c) ? '_' : c).ToArray()).Trim().TrimEnd('.', ' ');
         if (cleaned.Length == 0) return "github_file";
         if (WindowsReservedNames.Contains(cleaned.Split('.')[0])) cleaned = "_" + cleaned;
         return cleaned;
