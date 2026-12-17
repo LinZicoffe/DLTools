@@ -25,7 +25,7 @@
 | R3 | MIT 许可随发布产物附带（"其他"16 闭环）：THIRD-PARTY-NOTICES.md 声明为主程序的内容文件，复制到构建与发布输出（普通与单文件发布均在 exe 旁），只要安装包打包整个发布目录即附带；补回归用例防配置被删（增量构建不清旧文件，需干净构建才报错） | 烧录上位机程序/DL小工具.csproj；tests/DLTools.Tests/ThirdPartyNoticesTests.cs；README.md | 已完成 |
 | R4 | 全项目审查（2026-12-17）下载组返工一：链接误解析与凭据外泄。releases/download/{tag} 少文件名时按该 tag 查询；/releases/latest/download/{文件} 按直链下载指定文件；github.com/{o}/{r}/raw/... 转 raw 直链；issues/pull/tags/branches 等非下载页在加速路径明确拒绝而不是落到最新 Release（关闭加速时按普通链接原样下载该页面）；嵌套代理剥离覆盖 user:pass@；下载页对套代理前缀的链接无论加速开关都做特征扫描（逐级解码、反斜杠规整，出现 "@GitHub 域名" 或凭据类查询键即拒绝），覆盖单斜杠协议、多级代理、编码分隔符、双重编码；凭据查询名补 authorization/auth/jwt/bearer/credential(s)/apikey，键名按驼峰、-_. 拆段、解码后匹配，token/secret/password/signature 后缀兜底 | Services/Downloads/GitHubUrlParser.cs、GitHubAccelService.cs（EnsureNoCredentials、PlanAsync）；ViewModels/DownloadViewModel.cs；tests/DLTools.Tests/GitHubUrlParserTests.cs、GitHubAccelServiceTests.cs、DownloadViewModelTests.cs | 已完成 |
 | R5 | 下载组返工二：校验值来源与尺寸。GitHubMirrorPool.FetchApiResultAsync 标明结果是否来自官方直连；镜像 API 返回的 asset.digest 在解析时丢弃，附件直链的 digest 同样只认官方直连；SHA256SUMS 只经官方直连抓取（不再回退镜像）且须与所选资产同属一个 Release 目录，直连不通即按无校验值处理；可信尺寸取官方 API 给出的资产大小或官方直连实测大小，有可信尺寸时严格比对（不报大小或大小不符的节点均剔除），无可信尺寸时仅做镜像间多数表决并保留不报大小的节点（源码 zip 等场景直连本就不报大小，剔除会让单个报大小的恶意镜像独占候选）；阶段 2 稳态请求报告的大小同样复核；镜像 API 给出的大小与官方直连实测不一致时终态停止；DownloadOptions 新增 ExpectedTotalBytes，GitHub 计划仅填入可信尺寸，引擎对探测大小不符的候选 failover，单流无 Content-Length 时按期望大小对账而非读到 EOF 即提交 | Services/Downloads/GitHubMirrorPool.cs、GitHubAccelService.cs、DownloadEngine.cs；Models/Downloads/DownloadModels.cs；tests/DLTools.Tests/GitHubAccelServiceTests.cs、DownloadEngineTests.cs | 已完成 |
-| R6 | 下载组返工三：续传核对已落盘字节。续传前 .dltmp 长度须等于总长，并对已完成区间首尾回读抽查比对，不一致作废重下 | Services/Downloads/DownloadEngine.cs；tests/DLTools.Tests/DownloadEngineTests.cs | 未开始 |
+| R6 | 下载组返工三：续传核对已落盘字节。验证器（ETag/Last-Modified）只说明远端未变，防不了本地 .dltmp 被截断/改写或换节点后内容不同：续传前 .dltmp 长度须等于总长，并对每个已完成区间首尾各回读 64KiB（带 If-Range，最多 16 个窗口均匀抽取）与本地比对；长度不符、内容不符、回 200 或 Content-Range 起止/总长不符即作废续传记录全新下载；核对中的瞬时错误（429/5xx/断流/卡顿）与探测同级重试退避，用尽后才抛出（交 failover，续传记录保留）。抽查非全量：未抽到位置的同长度改写仍须 SHA-256 兜底 | Services/Downloads/DownloadEngine.cs；tests/DLTools.Tests/DownloadEngineTests.cs | 已完成 |
 
 ## 已知风险
 
@@ -81,10 +81,28 @@
 20. R2 第 2 轮复审通过后采纳的修复（随 R2 提交，第 3 轮复审确认）：第 2 轮指出固定预留值在底部状态文字很长（5 行以上）时会把底部提示顶出窗口——改为 MultiBinding 按标题与底部提示的实际高度扣除；实现中发现可用高度不能取页面根（内容溢出时页面根会被排得比视口更高），而 `RelativeSource AncestorType=Frame` 在"页面实例由 ViewModel 缓存、后挂入 Frame"的场景下解析失败（子绑定状态 PathError），故由 DownloadPage 的 code-behind 在加载后沿视觉树找到 Frame 并暴露 ViewportHeight 依赖属性，绑定改用 ElementName；边距预留补上标题的 18 像素外边距与 6 像素边框裕量（共 48）；表单区下限由 240 降为 160，使最小窗口下长状态文字也不把底部顶出窗口；截图前等待 Expander 动画完成；转换器注释改为与实测一致；1000×700 折叠态补不越界断言。
 21. R4 审查记录（3 轮，第 3 轮通过）：第 1 轮阻塞为内层 http 的代理链接因解析器不认作 GitHub 而跳过凭据检查——改为不依赖 IsGitHub 的 EnsureNoProxiedCredentials；第 2 轮阻塞为该函数按结构解析可被绕过（查询里的 "://"、单斜杠协议、多级代理、密码含编码的 / ?、反斜杠）——改为对外层 PathAndQuery 逐级解码做特征扫描。另修正键名拆段 Split('-', '_', …) 误绑到 Split(char, int count, …) 重载导致 "_" 从未参与拆分的问题。第 3 轮通过后的非阻塞建议（未实施）：Tab/全角/IP 字面量等刻意混淆写法仍可绕过（非误粘贴场景，可选扫描 ghp_/github_pat_ 等令牌前缀兜底）；扫描对未套代理但查询里出现 GitHub 地址的普通链接也生效（如 ?email=noreply@github.com、?src=https://github.com/...&token=… 会被拒，罕见）；驼峰拆段后 keyId/cache-key/auth_type 在 GitHub 链接上被视为凭据；关闭加速时的 VM 正向用例与 gh-proxy ?q= 写法用例待补。
 22. R5 审查记录（2 轮，第 2 轮通过）：第 1 轮阻塞为"有节点报大小即剔除不报大小的节点"在源码 zip 场景（codeload 直连与正常镜像都不报大小）下，让单个报大小的恶意镜像独占候选且其大小成为期望大小——改为仅在有可信尺寸（官方 API 或官方直连实测）时严格比对，可信尺寸才进入 ExpectedTotalBytes；同轮建议一并处理：阶段 2 报告的大小复核、校验文件须与资产同属一个 Release 目录、探测大小为 0 不触发不符。第 2 轮通过后采纳：阶段 1 无人报大小时不做阶段 2 复核（避免误剔阶段 2 才报大小的诚实节点）；单流已知期望大小时超出即中止（不等读到 EOF）。未采纳（留档）：可信尺寸严格模式下返回 200 且无 Content-Length 的镜像被剔除，直连不通时可能清空候选（可改为保留并排后，引擎已按期望大小对账）；同名资产重新上传后 API 镜像缓存过期会触发"大小不一致"终态停止（罕见，文案已提示关闭加速）。剩余风险：官方直连与官方 API 都不可达时没有可信校验值与尺寸，镜像可供给同尺寸篡改内容——即已知风险 1，界面会提示无官方校验值。
+23. R6 审查记录（2 轮，第 2 轮通过）：第 1 轮阻塞为续传核对的最多 16 次回读没有重试——一次瞬时 429/5xx/断流就让单地址任务失败，多候选时 failover 到验证器不同的镜像还会作废续传记录；已改为与探测同级的重试退避。同轮建议一并处理：64~128KiB 已完成区间的尾窗口接续首窗口不留空档、比对 Content-Range 总长。第 2 轮通过后采纳：核对开始时显示"正在核对续传数据…"，补 64~128KiB 空档用例。未采纳（留档）：核对请求串行（慢节点首字节约 1 秒时续传起步约延后 16 秒，可改 2~4 并发）；核对读不经限速（每次尝试至多 1MiB）。全量套件本轮 IpPurityRunnerTests 偶发失败 1 例（已知风险 8），单跑通过。
 
 ---
 
 ## 更新记录
+
+### 2026年12月17日（更新10）
+
+**更新内容**
+
+完成待办 R6：全项目审查下载组返工三——续传核对已落盘字节。
+
+- 续传前 .dltmp 长度须等于总长；每个已完成区间首尾各回读 64KiB（带 If-Range，最多 16 个窗口均匀抽取）与本地比对，不符、回 200 或 Content-Range 不符即作废续传记录全新下载。
+- 核对中的瞬时错误与探测同级重试退避；用例覆盖首/尾/空档改写、长度截断、回 200、总长不符、瞬时 503、16 窗口上限，既有续传用例改为允许前缀内的核对窗口。
+
+**修改位置**
+
+烧录上位机程序/Services/Downloads/DownloadEngine.cs；tests/DLTools.Tests/DownloadEngineTests.cs
+
+**对应待办**
+
+R6
 
 ### 2026年12月17日（更新9）
 

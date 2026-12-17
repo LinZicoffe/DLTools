@@ -420,7 +420,7 @@ public class DownloadEngineTests : IDisposable
         Assert.True(result.Completed);
         Assert.True(result.Resumed);
         Assert.Equal(data, await File.ReadAllBytesAsync(result.FilePath!));
-        Assert.All(resumeServer.SnapshotRanges(), range => Assert.True(range.Start >= 2 * 1024 * 1024));
+        AssertResumeOnlyChecksCompletedPrefix(resumeServer.SnapshotRanges(), 2 * 1024 * 1024);
         // 续传请求必须携带 If-Range（探测 ETag "v1"）：资源变更时服务器回 200 触发重下而非拼接
         Assert.All(resumeTransport.SnapshotRequests()
             .Where(request => request.RangeStart is not null && request.RangeEnd != 0),
@@ -574,7 +574,7 @@ public class DownloadEngineTests : IDisposable
 
         Assert.True(result.Completed);
         Assert.True(result.Resumed); // 无 ETag 时 Last-Modified 一致同样允许续传
-        Assert.All(resumeServer.SnapshotRanges(), range => Assert.True(range.Start >= 2 * 1024 * 1024));
+        AssertResumeOnlyChecksCompletedPrefix(resumeServer.SnapshotRanges(), 2 * 1024 * 1024);
         // 无 ETag 时 If-Range 退回 Last-Modified 日期条件
         Assert.All(resumeTransport.SnapshotRequests()
             .Where(request => request.RangeStart is not null && request.RangeEnd != 0),
@@ -1233,8 +1233,206 @@ public class DownloadEngineTests : IDisposable
         Assert.True(result.Completed, result.Error);
         Assert.True(result.Resumed);
         Assert.Equal(data, await File.ReadAllBytesAsync(result.FilePath!));
-        Assert.All(server.SnapshotRanges(), range => Assert.True(range.Start >= 1024 * 1024,
-            $"续传不应重拉已完成前缀，实际起点 {range.Start}"));
+        AssertResumeOnlyChecksCompletedPrefix(server.SnapshotRanges(), 1024 * 1024);
+    }
+
+    /// <summary>预置一份"[0,2MiB) 已完成 1MiB"的续传现场；mutate 可改写落盘的 .dltmp 内容。</summary>
+    private async Task<string> PrepareResumeAsync(byte[] data, Action<byte[]>? mutate = null, long? tempLength = null,
+        int completed = 1024 * 1024)
+    {
+        var destination = Path.Combine(_workspace.Root, "out");
+        Directory.CreateDirectory(destination);
+        var finalPath = Path.Combine(destination, "fw.bin");
+        DownloadJournal.Create(finalPath, "http://8.8.8.8/fw.bin", "\"v1\"", "", data.Length, "fw.bin", "",
+        [
+            new DownloadSegment(0, 2 * 1024 * 1024 - 1, completed),
+            new DownloadSegment(2 * 1024 * 1024, data.Length - 1, 0)
+        ]);
+        var local = data[..completed].ToArray();
+        mutate?.Invoke(local);
+        var tempPath = DownloadJournal.TempPathFor(finalPath);
+        await File.WriteAllBytesAsync(tempPath, local);
+        using (var extend = new FileStream(tempPath, FileMode.Open, FileAccess.Write, FileShare.None))
+            extend.SetLength(tempLength ?? data.Length);
+        return destination;
+    }
+
+    [Theory]
+    [InlineData(100)]                  // 首窗口内
+    [InlineData(1024 * 1024 - 10)]     // 尾窗口内
+    public async Task Resume_LocalBytesDifferFromRemote_RestartsFromScratch(int corruptAt)
+    {
+        var data = TestData(3 * 1024 * 1024);
+        var destination = await PrepareResumeAsync(data, local => local[corruptAt] ^= 0xFF);
+        var server = new LoggedSegmentServer(data);
+        var transport = new FakeDownloadTransport((request, _) => Task.FromResult(server.Serve(request)));
+        var progress = new List<DownloadProgress>();
+
+        var result = await CreateEngine(transport).DownloadAsync(new DownloadOptions
+        {
+            Url = "http://8.8.8.8/fw.bin", DestinationDirectory = destination, Connections = 2
+        }, update => { lock (progress) progress.Add(update); return Task.CompletedTask; }, CancellationToken.None);
+
+        Assert.True(result.Completed, result.Error);
+        Assert.False(result.Resumed);
+        Assert.Equal(data, await File.ReadAllBytesAsync(result.FilePath!));
+        lock (progress) Assert.Contains(progress, update => update.Message.Contains("续传记录与已下载数据不一致"));
+    }
+
+    [Fact]
+    public async Task Resume_CompletedBetweenOneAndTwoWindows_ChecksTheWholeCompletedPart()
+    {
+        var data = TestData(3 * 1024 * 1024);
+        // 已完成 100KiB：首窗口 0-64KiB，尾窗口须接续覆盖 64KiB-100KiB，70KiB 处的改写不能漏检
+        var destination = await PrepareResumeAsync(data, local => local[70 * 1024] ^= 0xFF, completed: 100 * 1024);
+        var server = new LoggedSegmentServer(data);
+        var transport = new FakeDownloadTransport((request, _) => Task.FromResult(server.Serve(request)));
+
+        var result = await CreateEngine(transport).DownloadAsync(new DownloadOptions
+        {
+            Url = "http://8.8.8.8/fw.bin", DestinationDirectory = destination, Connections = 2
+        }, _ => Task.CompletedTask, CancellationToken.None);
+
+        Assert.True(result.Completed, result.Error);
+        Assert.False(result.Resumed);
+        Assert.Equal(data, await File.ReadAllBytesAsync(result.FilePath!));
+    }
+
+    [Fact]
+    public async Task Resume_TempFileShorterThanTotal_RestartsFromScratch()
+    {
+        var data = TestData(3 * 1024 * 1024);
+        var destination = await PrepareResumeAsync(data, tempLength: 2 * 1024 * 1024);
+        var server = new LoggedSegmentServer(data);
+        var transport = new FakeDownloadTransport((request, _) => Task.FromResult(server.Serve(request)));
+
+        var result = await CreateEngine(transport).DownloadAsync(new DownloadOptions
+        {
+            Url = "http://8.8.8.8/fw.bin", DestinationDirectory = destination, Connections = 2
+        }, _ => Task.CompletedTask, CancellationToken.None);
+
+        Assert.True(result.Completed, result.Error);
+        Assert.False(result.Resumed);
+        Assert.Equal(data, await File.ReadAllBytesAsync(result.FilePath!));
+        Assert.DoesNotContain(server.SnapshotRanges(), range => range.End - range.Start + 1 == 64 * 1024); // 长度不符不必回读
+    }
+
+    [Fact]
+    public async Task Resume_CheckAnsweredWith200_RestartsFromScratch()
+    {
+        var data = TestData(3 * 1024 * 1024);
+        var destination = await PrepareResumeAsync(data);
+        var checks = 0;
+        var server = new LoggedSegmentServer(data)
+        {
+            // 抽查请求回 200：If-Range 不成立（远端已变）
+            Override = request => request.RangeStart == 0 && request.RangeEnd == 64 * 1024 - 1
+                && Interlocked.Increment(ref checks) == 1
+                ? FakeDownloadTransport.OkFull(data.Length, data)
+                : null
+        };
+        var transport = new FakeDownloadTransport((request, _) => Task.FromResult(server.Serve(request)));
+
+        var result = await CreateEngine(transport).DownloadAsync(new DownloadOptions
+        {
+            Url = "http://8.8.8.8/fw.bin", DestinationDirectory = destination, Connections = 2
+        }, _ => Task.CompletedTask, CancellationToken.None);
+
+        Assert.True(result.Completed, result.Error);
+        Assert.False(result.Resumed);
+        Assert.Equal(data, await File.ReadAllBytesAsync(result.FilePath!));
+    }
+
+    [Fact]
+    public async Task Resume_TransientErrorDuringCheck_RetriesAndStillResumes()
+    {
+        var data = TestData(3 * 1024 * 1024);
+        var destination = await PrepareResumeAsync(data);
+        var checks = 0;
+        var server = new LoggedSegmentServer(data)
+        {
+            Override = request => request.RangeStart == 0 && request.RangeEnd == 64 * 1024 - 1
+                && Interlocked.Increment(ref checks) == 1
+                ? FakeDownloadTransport.Status(503)
+                : null
+        };
+        var transport = new FakeDownloadTransport((request, _) => Task.FromResult(server.Serve(request)));
+        var delays = new List<TimeSpan>();
+
+        var result = await CreateEngine(transport, delays).DownloadAsync(new DownloadOptions
+        {
+            Url = "http://8.8.8.8/fw.bin", DestinationDirectory = destination, Connections = 2
+        }, _ => Task.CompletedTask, CancellationToken.None);
+
+        Assert.True(result.Completed, result.Error);
+        Assert.True(result.Resumed);
+        Assert.Single(delays);
+        Assert.Equal(data, await File.ReadAllBytesAsync(result.FilePath!));
+    }
+
+    [Fact]
+    public async Task Resume_CheckReportsDifferentTotal_RestartsFromScratch()
+    {
+        var data = TestData(3 * 1024 * 1024);
+        var destination = await PrepareResumeAsync(data);
+        var server = new LoggedSegmentServer(data)
+        {
+            Override = request => request.RangeStart == 0 && request.RangeEnd == 64 * 1024 - 1
+                ? FakeDownloadTransport.Partial(data.Length + 1, 0, 64 * 1024 - 1, data[..(64 * 1024)])
+                : null
+        };
+        var transport = new FakeDownloadTransport((request, _) => Task.FromResult(server.Serve(request)));
+
+        var result = await CreateEngine(transport).DownloadAsync(new DownloadOptions
+        {
+            Url = "http://8.8.8.8/fw.bin", DestinationDirectory = destination, Connections = 2
+        }, _ => Task.CompletedTask, CancellationToken.None);
+
+        Assert.True(result.Completed, result.Error);
+        Assert.False(result.Resumed);
+    }
+
+    [Fact]
+    public async Task Resume_ManyCompletedSegments_ChecksAtMostSixteenWindows()
+    {
+        var data = TestData(3 * 1024 * 1024);
+        const int segmentBytes = 256 * 1024;
+        const int completedBytes = 200 * 1024;
+        var destination = Path.Combine(_workspace.Root, "out");
+        Directory.CreateDirectory(destination);
+        var finalPath = Path.Combine(destination, "fw.bin");
+        DownloadJournal.Create(finalPath, "http://8.8.8.8/fw.bin", "\"v1\"", "", data.Length, "fw.bin", "",
+            Enumerable.Range(0, data.Length / segmentBytes)
+                .Select(i => new DownloadSegment(i * segmentBytes, (i + 1L) * segmentBytes - 1, completedBytes)).ToList());
+        var local = new byte[data.Length];
+        for (var i = 0; i < data.Length / segmentBytes; i++)
+            Array.Copy(data, i * segmentBytes, local, i * segmentBytes, completedBytes);
+        await File.WriteAllBytesAsync(DownloadJournal.TempPathFor(finalPath), local);
+        var server = new LoggedSegmentServer(data);
+        var transport = new FakeDownloadTransport((request, _) => Task.FromResult(server.Serve(request)));
+
+        var result = await CreateEngine(transport).DownloadAsync(new DownloadOptions
+        {
+            Url = "http://8.8.8.8/fw.bin", DestinationDirectory = destination, Connections = 2
+        }, _ => Task.CompletedTask, CancellationToken.None);
+
+        Assert.True(result.Completed, result.Error);
+        Assert.True(result.Resumed);
+        Assert.Equal(data, await File.ReadAllBytesAsync(result.FilePath!));
+        // 12 段 × 首尾 2 窗口 = 24 个候选窗口，均匀抽取 16 个；落在已完成区间内的请求即核对请求
+        var checks = server.SnapshotRanges().Count(range =>
+            range.Start % segmentBytes + (range.End - range.Start + 1) <= completedBytes);
+        Assert.Equal(16, checks);
+    }
+
+    /// <summary>续传只对已完成前缀做 64KiB 首尾抽查，传输请求一律从前缀之后开始。</summary>
+    private static void AssertResumeOnlyChecksCompletedPrefix(IReadOnlyList<(long Start, long End)> ranges, long prefix)
+    {
+        Assert.Contains(ranges, range => range.Start == 0 && range.End == 64 * 1024 - 1);
+        Assert.Contains(ranges, range => range.Start == prefix - 64 * 1024 && range.End == prefix - 1);
+        Assert.All(ranges, range => Assert.True(
+            range.Start >= prefix || (range.End < prefix && range.End - range.Start + 1 <= 64 * 1024),
+            $"续传不应重拉已完成前缀，实际区间 {range.Start}-{range.End}"));
     }
 
     [Fact]

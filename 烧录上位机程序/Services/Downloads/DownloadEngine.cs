@@ -226,6 +226,16 @@ public sealed class DownloadEngine
                 journal = null;
                 planner = StartFresh(finalPath, total, probe, state.Options, out journal);
             }
+            else if (!await ResumeDataMatchesWithRetryAsync(candidateUrl, finalPath, total, segments,
+                         IfRangeValueOf(probe), cancellationToken).ConfigureAwait(false))
+            {
+                await state.ReportAsync(DownloadTaskState.Downloading, total, 0, 0,
+                    "续传记录与已下载数据不一致，放弃续传重新下载。", immediate: true, cancellationToken)
+                    .ConfigureAwait(false);
+                DownloadJournal.DeleteAll(finalPath);
+                journal = null;
+                planner = StartFresh(finalPath, total, probe, state.Options, out journal);
+            }
             else
             {
                 planner = DynamicSegmentPlanner.Resume(total, segments); // 兼容旧静态段表与任意粒度
@@ -240,9 +250,7 @@ public sealed class DownloadEngine
 
         var handle = File.OpenHandle(DownloadJournal.TempPathFor(finalPath), FileMode.Open, FileAccess.Write,
             FileShare.None, FileOptions.Asynchronous);
-        // If-Range 校验值：优先强 ETag（弱 ETag 禁入 If-Range，RFC 7233 §3.2），其次 Last-Modified
-        // （资源已变更时服务器回 200，触发单流重下）
-        var ifRangeValue = IsStrongETag(probe.ETag) ? probe.ETag : probe.LastModified;
+        var ifRangeValue = IfRangeValueOf(probe);
         try
         {
             Interlocked.Exchange(ref state.DoneRaw, planner.CompletedBytes);
@@ -584,6 +592,112 @@ public sealed class DownloadEngine
             throw new DownloadTransportException($"分段超过 {_stallTimeout.TotalSeconds:0} 秒无数据，重试该分段。");
         }
         return await readTask.ConfigureAwait(false);
+    }
+
+    /// <summary>If-Range 校验值：优先强 ETag（弱 ETag 禁入 If-Range，RFC 7233 §3.2），其次 Last-Modified
+    /// （资源已变更时服务器回 200，触发单流重下）。</summary>
+    private static string IfRangeValueOf(RangeProbeResult probe) =>
+        IsStrongETag(probe.ETag) ? probe.ETag : probe.LastModified;
+
+    private const int ResumeCheckWindowBytes = 64 * 1024;
+    private const int ResumeCheckMaxWindows = 16;
+
+    /// <summary>续传核对与探测同级重试：一次瞬时 429/5xx/断流不应让单候选任务失败，
+    /// 也不应触发 failover（换节点后验证器通常不符，续传记录会被作废）。</summary>
+    private async Task<bool> ResumeDataMatchesWithRetryAsync(string candidateUrl, string finalPath, long total,
+        IReadOnlyList<DownloadSegment> segments, string ifRangeValue, CancellationToken cancellationToken)
+    {
+        var state = _state!;
+        await state.ReportAsync(DownloadTaskState.Connecting, state.Total, state.Done, 0, "正在核对续传数据…",
+            immediate: true, cancellationToken).ConfigureAwait(false);
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return await ResumeDataMatchesAsync(candidateUrl, finalPath, total, segments, ifRangeValue, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (DownloadTransportException error) when (!error.Terminal)
+            {
+                ReportRefusal(candidateUrl, error);
+                if (attempt >= _maxAttempts) throw;
+                var backoff = BackoffFor(attempt, error.RetryAfterSeconds);
+                await state.ReportAsync(DownloadTaskState.Connecting, state.Total, state.Done, 0,
+                    $"续传核对重试（第 {attempt}/{_maxAttempts} 次，{backoff.TotalMilliseconds:0}ms 后）：{error.Message}",
+                    immediate: true, cancellationToken).ConfigureAwait(false);
+                await _retryDelay(backoff, cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>续传前核对已落盘数据：.dltmp 长度须等于总长，并对已完成区间首尾各回读一个窗口与远端比对
+    /// （最多 16 个窗口，均匀抽取）。验证器只说明远端未变，防不了本地文件被截断/改写或换节点后内容不同。
+    /// 抽查不是全量校验：未抽到的同长度篡改仍需 SHA-256 兜底。远端回 200（If-Range 不成立）或内容不符返回 false；
+    /// 其余传输错误照常抛出。</summary>
+    private async Task<bool> ResumeDataMatchesAsync(string candidateUrl, string finalPath, long total,
+        IReadOnlyList<DownloadSegment> segments, string ifRangeValue, CancellationToken cancellationToken)
+    {
+        var tempPath = DownloadJournal.TempPathFor(finalPath);
+        var info = new FileInfo(tempPath);
+        if (!info.Exists || info.Length != total) return false;
+
+        var windows = new List<(long Start, long End)>();
+        foreach (var segment in segments.Where(segment => segment.Completed > 0))
+        {
+            var doneEnd = segment.Start + Math.Min(segment.Completed, segment.Length) - 1;
+            var headEnd = Math.Min(segment.Start + ResumeCheckWindowBytes - 1, doneEnd);
+            windows.Add((segment.Start, headEnd));
+            var tailStart = Math.Max(doneEnd - ResumeCheckWindowBytes + 1, headEnd + 1); // 64~128KiB 时尾窗口接续首窗口，不留空档
+            if (tailStart <= doneEnd) windows.Add((tailStart, doneEnd));
+        }
+        if (windows.Count == 0) return true; // 尚无已完成字节：没有可核对的数据
+        if (windows.Count > ResumeCheckMaxWindows)
+        {
+            var step = (windows.Count - 1) / (double)(ResumeCheckMaxWindows - 1);
+            windows = Enumerable.Range(0, ResumeCheckMaxWindows).Select(i => windows[(int)Math.Round(i * step)]).ToList();
+        }
+
+        using var local = File.OpenHandle(tempPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, FileOptions.Asynchronous);
+        var localBuffer = new byte[ResumeCheckWindowBytes];
+        var remoteBuffer = new byte[ResumeCheckWindowBytes];
+        var chunk = new byte[BufferSize];
+        foreach (var (start, end) in windows)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var length = (int)(end - start + 1);
+            var response = await _transport.SendAsync(
+                new TransportRequest(candidateUrl, start, end, ifRangeValue.Length > 0 ? ifRangeValue : null,
+                    _state!.Options.EnforcePublicHttps), cancellationToken).ConfigureAwait(false);
+            await using (response.ConfigureAwait(false))
+            {
+                if (response.StatusCode == 200) return false; // If-Range 不成立：远端已变
+                if (response.StatusCode != 206)
+                    throw RangeProbe.Classify(response.StatusCode, response.RetryAfterSeconds);
+                if (!RangeProbe.TryParseContentRange(response.ContentRange, out var contentStart, out var contentEnd, out var contentTotal)
+                    || contentStart != start || contentEnd != end || contentTotal is { } reportedTotal && reportedTotal != total)
+                    return false;
+                var received = 0;
+                while (received < length)
+                {
+                    var read = await ReadWithWatchdogAsync(response.Content, chunk, Math.Min(chunk.Length, length - received),
+                        cancellationToken).ConfigureAwait(false);
+                    if (read == 0)
+                        throw new DownloadTransportException("续传核对时连接提前结束。");
+                    Buffer.BlockCopy(chunk, 0, remoteBuffer, received, read);
+                    received += read;
+                }
+            }
+            var localRead = 0;
+            while (localRead < length)
+            {
+                var read = await RandomAccess.ReadAsync(local, localBuffer.AsMemory(localRead, length - localRead),
+                    start + localRead, cancellationToken).ConfigureAwait(false);
+                if (read == 0) return false;
+                localRead += read;
+            }
+            if (!localBuffer.AsSpan(0, length).SequenceEqual(remoteBuffer.AsSpan(0, length))) return false;
+        }
+        return true;
     }
 
     private static bool CoversRange(IReadOnlyList<DownloadSegment> segments, long total)
