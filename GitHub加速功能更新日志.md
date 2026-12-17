@@ -54,7 +54,7 @@
 2. GitHubUrlParser.SanitizeFileName 已在待办 C 处理：Windows 保留设备名加下划线前缀、尾部点/空格剥除（".." 在 URI 规范化阶段即被折叠，到不了清洗函数）；裸 github.com 单段路径仍按普通直链处理（IsGitHub=false）。
 3. 参考仓库最新提交 648c13a 仅改 README（源码相对已研读的 3bdc88f 无变化）。README 披露并已并入待办 B 的设计点：asset.digest 校验、Windows 资产优选、含凭据 URL 禁走代理。
 4. 约束 4 要求的"docs 记录"已在待办 C 完成：README 功能表/使用说明/验证表记录 MIT 参考仓库与版权声明，THIRD-PARTY-NOTICES.md 保留上游完整许可文本。
-5. 参考仓库浅克隆：旧版 %TEMP%/github-fast-download-ref、新版 %TEMP%/github-fast-download-ref-new（会话临时产物，不入库，任务结束后清理）。
+5. 参考仓库浅克隆（%TEMP%/github-fast-download-ref 与 -new）为会话临时产物，不入库，收尾时已清理。
 6. GitHubUrlParser.CleanInputUrl 的尾部处理已在待办 C 修正：右括号落单才视为句子标点，成对括号属于文件名（如 wiki 页面 Page_(note)）。
 7. 审查建议未采纳项：无。第 4 轮建议"剥方括号在 .NET 8 为空操作可删"——保留并注明仅作防御（防实现差异导致环回放行），零逻辑变更。
 8. 对已提交待办 A 的后续调整（随 B 提交）：节点池合并顺序由"兜底在前"改为"在线节点在前"（MirrorHub 维护的是当前活跃节点；原顺序下测速候选 Take(22) 被兜底占满，在线节点永不参与）；测速候选上限 22 → 30。A 的对应测试断言已同步更新。
@@ -72,6 +72,31 @@
 ---
 
 ## 更新记录
+
+### 2026年12月17日（更新5）
+
+**更新内容**
+
+GitHub加速功能开发完成。回填待办 R1 提交哈希 0a343e3。
+
+**完成情况**
+
+- 所有开发待办已完成（A、B、C 及返工 R1）
+- 本地验证已通过
+- 最终项目级审查已通过
+- 最终 Git 提交随本条目一并执行
+
+**交付概要**
+
+- 提交链：32b28da（A）→ 6c8a0c7（B）→ 01c7b18（C）→ 0a343e3（R1），均在 `feature/github-accel`，未合并 `main`、未推送。
+- 审查：A 共 4 轮（第 3 轮触及单步上限经用户裁决）、B 共 3 轮、C 共 3 轮、R1 1 轮、最终综合审查 1 轮，均最终通过；各轮建议的采纳与未实施项见"已知风险"与"其他"。
+- 验证：Release 构建 0 警告 0 错误；全量默认套件 757 通过/46 跳过/0 失败可复现（并行负载高时既有 IpPurityRunnerTests 偶发抖动）；真实公网联调（ripgrep Release 页 15 秒完成解析、31 节点探活、下载与 SHA-256 校验）与下载页 UI 冒烟通过，截图在 docs/images/download-github-accel-*.png。
+- 未改动下载引擎核心；对既有代码的修改限于 DownloadUrlGuard（IdnHost 判定与基准段放行）与下载页 ViewModel/XAML。
+- 待用户验收/决定：合并 `main` 与推送；下载页真实交互人工回归（粘贴仓库主页/Release 页/直链各试一次，含开关关闭与含令牌链接的提示）；对外分发二进制前让打包流程附带 THIRD-PARTY-NOTICES.md（"其他"16）。
+
+**最终状态**
+
+开发完成
 
 ### 2026年12月17日（更新4）
 
@@ -106,7 +131,7 @@
 
 **Git Commit**
 
-feat(R1): 落实 GitHub 加速最终审查建议
+feat(R1): 落实 GitHub 加速最终审查建议（0a343e3）
 
 ### 2026年12月17日（更新3）
 
