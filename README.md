@@ -293,7 +293,7 @@ J-Link DLL可放在EXE旁，也支持SEGGER安装目录、IAR捆绑目录和PATH
 | 2026-11-21 高速下载二轮审查修复 | 用户要求再次开启多 agent 审查，5 维独立复审确认终审结论，修复 3×P1+2×P2（弱 ETag 禁入 If-Range 并退出续传验证器/Last-Modified 双侧判定/SendAsync 响应头超时 60s/finally 落盘防护/journal 持久化非致命化），新增 4 用例：全仓 537 通过/0 失败/44 跳过，门控 556/25/0（含真实回环头挂起超时恢复用例）；遗留 P2/P3 五条已登记功能日志，2026-11-21 随分支一并合入 `main` |
 | 2026-11-21 导航液态玻璃选中胶囊 | 左侧导航改造为 StackPanel + 纯视觉胶囊层（不参与命中测试、不改 ViewModel 与页面、不新增 NuGet 依赖）：切页时 460ms BackEase 滑动 + 纵向拉伸回弹（1→1.24→0.96→1），启动与窗口缩放无动画落位；外观全部资源化（DynamicResource）便于整键换肤。Release 构建零警告零错误；UIA 实机验证浅/深主题启动落位、动画中途拉伸帧、落定对齐、缩放校正与页面布局无回归；用户实测确认 |
 | 2026-11-25 IP 纯净度 | 自 `feature/ip-purity-check` 合入 `main`：Release 构建零警告零错误；排除实网项后 600 通过、0 失败、44 跳过。实网检测 1 次通过。窗口截图见 `docs/images/ip-purity-*.png`。用户简单测试确认符合要求 |
-| 2026-12-17 GitHub 加速 | 于 `feature/github-accel` 开发并经最终综合审查（A/B/C 各经独立审查 + R1 返工）：Release 构建零警告零错误；R2 收尾后全仓 812 例中 765 通过/46 跳过，余 1 例为既有 IpPurityRunnerTests 并行负载下的时序抖动（单跑全绿，与本功能无关，复跑可得全绿）；门控界面用例（`DLTOOLS_DOWNLOAD_UI=1`）9/9 通过；移植 MIT 项目 github-fast-download 并加固（节点准入按 IdnHost 判定、首跳白名单与仓库归属校验、fake-IP 兼容）。真实公网联调：ripgrep Release 页 15 秒完成解析、31 节点探活、下载与 SHA-256 校验；下载页 UI 冒烟截图 `docs/images/download-github-accel-*.png`；下载页表单区已改为可滚动（展开"从镜像清单导入 / 下载设置"或底部状态变长时不再把页面顶出可视区、底部提示行完整可见，截图 `docs/images/download-expanders-*.png`、`download-long-status-*.png`）；第三方 MIT 许可声明随构建与发布输出附带。下载页真实交互尚未人工回归；尚未合入 `main`，待用户验收 |
+| 2026-12-17 GitHub 加速 | 于 `feature/github-accel` 开发并经最终综合审查（A/B/C 各经独立审查 + R1 返工）：Release 构建零警告零错误；全项目审查下载组返工（R4 链接误解析与凭据外泄、R5 校验值来源与期望大小、R6 续传核对，各经独立审查）后全仓 898 例中 851 通过/46 跳过，余 1 例为既有 IpPurityRunnerTests 并行负载下的时序抖动（单跑全绿，与本功能无关，复跑可得全绿）；门控界面用例（`DLTOOLS_DOWNLOAD_UI=1`）9/9 通过；移植 MIT 项目 github-fast-download 并加固（节点准入按 IdnHost 判定、首跳白名单与仓库归属校验、fake-IP 兼容）。真实公网联调：ripgrep Release 页 15 秒完成解析、31 节点探活、下载与 SHA-256 校验；下载页 UI 冒烟截图 `docs/images/download-github-accel-*.png`；下载页表单区已改为可滚动（展开"从镜像清单导入 / 下载设置"或底部状态变长时不再把页面顶出可视区、底部提示行完整可见，截图 `docs/images/download-expanders-*.png`、`download-long-status-*.png`）；第三方 MIT 许可声明随构建与发布输出附带。下载页真实交互尚未人工回归；尚未合入 `main`，待用户验收 |
 
 干净目标机运行时安装、异机授权恢复、重装恢复、真实断电、150% DPI，以及硬件取消/忙碌关窗等完整烧录回归仍待现场验收；2026-11-11 烧录页 MVVM 化改动了界面绑定（输入校验提示、按钮状态、阶段颜色、日志滚动），烧录页 UI 人工回归同样待补。高速下载与 C盘清理均以用户 2026-11-10 实测确认为准；IP 纯净度以用户 2026-11-25 简单测试确认为准。高速下载的公网大文件与自建清单联调细节、UI 截图（docs/images/download-ui.png），以及 C盘清理的 UI 截图与首次完整清理数字待补充记录。
 
@@ -312,6 +312,14 @@ J-Link DLL可放在EXE旁，也支持SEGGER安装目录、IAR捆绑目录和PATH
 ## 更新日志
 
 ### 2026-12-17
+
+*V2*：
+
+- 修复问题：GitHub 链接误解析——`releases/download/{tag}` 缺文件名时按该 tag 查询，issues / pull request / tags 等非下载页明确拒绝，不再落到最新 Release（`Services/Downloads/GitHubUrlParser.cs`）
+- 修复问题：凭据外泄——套第三方代理前缀的链接无论是否开启加速都扫描内嵌 `user:token@` 与 `authorization` / `jwt` / `bearer` / `apiKey` 等凭据查询参数（逐级解码、反斜杠与多级代理写法均覆盖）（`GitHubAccelService.cs`、`ViewModels/DownloadViewModel.cs`）
+- 修复问题：校验值来源——SHA-256 只采信官方直连取得的 asset.digest 与 SHA256SUMS，镜像供给的一律丢弃；文件大小以官方 API 或官方直连实测为准，严格剔除大小不符或不报大小的节点（`GitHubMirrorPool.cs`、`GitHubAccelService.cs`）
+- 修复问题：下载引擎新增期望大小（`ExpectedTotalBytes`），候选节点探测大小不符即切换；无 Content-Length 的响应按期望大小对账，不再读到连接结束就提交（`Services/Downloads/DownloadEngine.cs`）
+- 修复问题：续传前核对已下载数据——临时文件长度须等于总长，并对已完成区间首尾回读抽查，不一致则放弃续传重新下载；核对中的瞬时网络错误自动重试（`DownloadEngine.cs`）
 
 *V1*：
 
