@@ -21,6 +21,7 @@
 | B | GitHub 解析与两阶段稳态测速服务：API 镜像取 repo/Release 信息、64KB 探活 + 前 10 稳态测速、尺寸多数表决、校验值来源优先级（用户手填 > API 原生 asset.digest > SHA256SUMS.txt）、跨平台资产优选 Windows x64、含凭据 URL 拒走代理、候选地址首跳前的公网校验（须兼容 fake-IP DNS 环境，并处理既有 DownloadUrlGuard 的 IdnHost 差异），产出排序后的 DownloadOptions，含单元测试 | Services/Downloads/GitHubAccelService.cs、DownloadUrlGuard.cs（EnsureManifestUrl）；tests/DLTools.Tests/GitHubAccelServiceTests.cs、DownloadUrlGuardTests.cs | 已完成 |
 | C | 下载页接线：GitHub 链接自动识别、加速开关、后台线程解析/测速与进度提示、异步入队；异常契约（ArgumentException 与终态 DownloadTransportException 同时捕获）；B 审查遗留小修（直连 404 文案、tag 归属校验、在线节点截断、SHA256SUMS 直连优先、尺寸补全与 DNS 预算用例）；文件名保留名/TrimEnd(')') 兜底；构建/测试/UI 验证；README 与 docs 记录（含 MIT 来源与版权声明） | ViewModels/DownloadViewModel.cs（AddDownload、StartGitHubDownload、ResolveGitHubAsync、CreateGitHubAccel）、Pages/DownloadPage.xaml、GitHubAccelService.cs、GitHubMirrorPool.cs、GitHubUrlParser.cs、README.md、THIRD-PARTY-NOTICES.md；tests/DLTools.Tests/DownloadViewModelTests.cs、DownloadPageScreenshotTests.cs、DownloadGitHubIntegrationTests.cs；docs/images/download-github-accel-*.png | 已完成 |
 | R1 | 最终综合审查建议返工：文件名 URL 解码（含空格/非 ASCII 的附件不再落盘为 %20 且不丢校验值）；源码 zip 分支名校验（拒绝路径穿越与查询/片段字符并复核路径前缀）；SHA256SUMS 抓取改用通过准入与公网校验的节点；http 的 GitHub 链接不走加速 | Services/Downloads/GitHubUrlParser.cs（SanitizeFileName、Parse）、GitHubAccelService.cs（BuildSourceZipUrl、FetchChecksumFileAsync）；tests/DLTools.Tests/GitHubUrlParserTests.cs、GitHubAccelServiceTests.cs | 已完成 |
+| R2 | 下载页滚动回归修复（用户测试发现）：展开"从镜像清单导入"或"下载设置"后页面无法向下滚动。根因是下载页从未有滚动容器（BasePage 只是 Page，其他页面均有 ScrollViewer），新增的 GitHub 开关与提示让原本临界的高度更易溢出。表单区（新建下载 + 两个折叠区）包进 ScrollViewer，标题/下载任务列表/底部提示保持固定；UI 冒烟新增展开态用例（1280×800 与 1000×700），截图测试基座改为共用常驻 STA 线程 | Pages/DownloadPage.xaml；tests/DLTools.Tests/DownloadPageScreenshotTests.cs；docs/images/download-expanders-*.png | 待审查 |
 
 ## 已知风险
 
@@ -42,7 +43,7 @@
 16. 可达性探测使"Release 无附件"路径最坏 API 耗时约 90 秒；DNS 预算超时后 30 个阻塞的 Dns.GetHostAddresses 仍占用线程池线程直至 DNS 超时（无副作用，仅资源占用）。
 17. GitHub 加速开关为会话级（默认开启），未持久化到下载设置：需要长期关闭的用户每次启动都要手动取消勾选。
 18. ResolveGitHubAsync 无取消令牌且不计入关窗确认的活跃工作：关窗时续体被已关闭的 Dispatcher 丢弃、不会入队，解析在线程池跑到有界超时；极小窗口内入队后进程退出等同杀进程，依赖既有续传记录。按轻量化范围接受。
-19. DownloadPageScreenshotTests 与 IpPurityScreenshotTests 同时开门控会二次创建 Application 抛异常（沿用既有截图测试模式），两个开关须分别运行。
+19. DownloadPageScreenshotTests 的多个用例已改为共用一个常驻 STA 线程（Application 线程亲和且同一 AppDomain 只能创建一次，各用例独立起线程会触发跨线程访问）；但它与 IpPurityScreenshotTests 仍是不同的 Application 创建者，两个门控开关须分别运行。
 20. 真实联调用例断言各存活节点 TotalSize 与资产尺寸一致，若某节点返回无 Content-Length 的 200 会误报；仅门控运行，影响有限。
 21. 含 "/" 的 tag（如 release/1.0）：GitHubUrlParser 对 Release 页只取首段（parts[4]），会查错 tag 并报"没有附件"；附件直链取不到 digest（仍可下载）。属链接识别的既有限制，此类 tag 请改用附件直链或关闭加速。
 22. 解析中截图 download-github-accel-resolving-1280.png 由 UI 冒烟测试手工置位，输入框仍显示链接，与真实流程"立即清空"不符，仅证据口径问题。

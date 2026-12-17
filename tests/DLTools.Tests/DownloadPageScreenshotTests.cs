@@ -3,8 +3,7 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Media;
-using System.Windows.Media.Imaging;
-using System.Windows.Threading;
+using System.Windows.Media.Imaging;using System.Windows.Threading;
 using Xunit;
 using 烧录上位机程序.Pages;
 using 烧录上位机程序.ViewModels;
@@ -25,8 +24,6 @@ public class DownloadPageScreenshotTests
 
     private static async Task CaptureAsync()
     {
-        var app = new 烧录上位机程序.App();
-        app.InitializeComponent();
         var window = new 烧录上位机程序.MainWindow { Left = 40, Top = 40 };
         window.Show();
         var navigation = (MainWindowViewModel)window.DataContext;
@@ -68,6 +65,78 @@ public class DownloadPageScreenshotTests
         window.Close();
     }
 
+    [Fact]
+    public Task Capture_FormAreaScrollsWhenExpandersExpanded_TaskListStaysVisible()
+    {
+        if (!string.Equals(Environment.GetEnvironmentVariable("DLTOOLS_DOWNLOAD_UI"), "1", StringComparison.Ordinal))
+            return Task.CompletedTask;
+        return OnStaAsync(CaptureExpandedAsync);
+    }
+
+    /// <summary>回归：展开"从镜像清单导入"与"下载设置"后页面曾无法向下滚动。表单区现在在 ScrollViewer 内，
+    /// 任务列表与底部提示保持固定可见。</summary>
+    private static async Task CaptureExpandedAsync()
+    {
+        var window = new 烧录上位机程序.MainWindow { Left = 40, Top = 40 };
+        window.Show();
+        var navigation = (MainWindowViewModel)window.DataContext;
+        navigation.ShowDownloadCommand.Execute(null);
+        var page = (DownloadPage)navigation.CurrentPage!;
+        var directory = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "docs", "images"));
+        Directory.CreateDirectory(directory);
+        await LayoutAsync(window);
+
+        var expanders = new System.Collections.Generic.List<Expander>();
+        Collect(page, expanders);
+        Assert.Equal(2, expanders.Count);                            // 清单导入 + 下载设置
+        foreach (var expander in expanders) expander.IsExpanded = true;
+
+        foreach (var (width, height) in new[] { (1280d, 800d), (1000d, 700d) })
+        {
+            window.Width = width;
+            window.Height = height;
+            await LayoutAsync(window);
+
+            var formScroll = FindDescendant<ScrollViewer>(page);
+            Assert.NotNull(formScroll);
+            Assert.True(formScroll!.ScrollableHeight > 0, $"{width}x{height} 展开后表单区应可滚动");
+
+            await ShootAsync(window, Path.Combine(directory, $"download-expanders-expanded-{(int)width}.png"));
+
+            formScroll.ScrollToEnd();
+            await LayoutAsync(window);
+            await ShootAsync(window, Path.Combine(directory, $"download-expanders-scrolled-{(int)width}.png"));
+
+            // 任务列表与底部提示不随表单滚动，始终完整落在窗口内
+            var taskList = FindDescendant<GroupBox>(page);
+            Assert.NotNull(taskList);
+            var bottom = taskList!.TransformToAncestor(window).Transform(new Point(0, taskList.ActualHeight)).Y;
+            Assert.True(bottom <= window.ActualHeight, $"{width}x{height} 任务列表底部({bottom:0})应不超过窗口高度({window.ActualHeight:0})");
+        }
+        window.Close();
+    }
+
+    /// <summary>Application 只创建一次，且必须在本类共用的 STA 线程上创建（OnStaAsync 保证调用线程）。</summary>
+    private static void EnsureApp()
+    {
+        if (Application.Current is 烧录上位机程序.App) return;
+        new 烧录上位机程序.App().InitializeComponent();
+    }
+
+    private static void Collect<T>(DependencyObject root, System.Collections.Generic.List<T> found) where T : DependencyObject
+    {
+        if (root is T matched) found.Add(matched);
+        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+            Collect(VisualTreeHelper.GetChild(root, i), found);
+    }
+
+    private static T? FindDescendant<T>(DependencyObject root) where T : DependencyObject
+    {
+        var found = new System.Collections.Generic.List<T>();
+        Collect(root, found);
+        return found.FirstOrDefault();
+    }
+
     private static T? FindByAutomationName<T>(DependencyObject root, string name) where T : DependencyObject
     {
         if (root is T matched && string.Equals(AutomationProperties.GetName(root), name, StringComparison.Ordinal))
@@ -93,23 +162,29 @@ public class DownloadPageScreenshotTests
     private static Task LayoutAsync(Window window) =>
         window.Dispatcher.InvokeAsync(() => window.UpdateLayout(), DispatcherPriority.ApplicationIdle).Task;
 
-    private static Task OnStaAsync(Func<Task> action)
+    /// <summary>本类所有界面用例共用一个常驻 STA 线程：Application 与 WPF 对象线程亲和，同一 AppDomain 只能创建一次 Application，
+    /// 每个用例各起线程会在第二个用例触发跨线程访问或重复创建。</summary>
+    private static readonly Lazy<Dispatcher> SharedDispatcher = new(() =>
     {
-        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Dispatcher? dispatcher = null;
+        var ready = new ManualResetEventSlim();
         var thread = new Thread(() =>
         {
-            var dispatcher = Dispatcher.CurrentDispatcher;
+            dispatcher = Dispatcher.CurrentDispatcher;
             SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(dispatcher));
-            dispatcher.InvokeAsync(async () =>
-            {
-                try { await action(); completion.TrySetResult(); }
-                catch (Exception error) { completion.TrySetException(error); }
-                finally { dispatcher.BeginInvokeShutdown(DispatcherPriority.Background); }
-            });
+            ready.Set();
             Dispatcher.Run();
         }) { IsBackground = true };
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
-        return completion.Task.WaitAsync(TimeSpan.FromSeconds(40));
-    }
+        ready.Wait();
+        return dispatcher!;
+    });
+
+    private static Task OnStaAsync(Func<Task> action) =>
+        SharedDispatcher.Value.InvokeAsync(() =>
+        {
+            EnsureApp();
+            return action();
+        }).Task.Unwrap().WaitAsync(TimeSpan.FromSeconds(60));
 }
