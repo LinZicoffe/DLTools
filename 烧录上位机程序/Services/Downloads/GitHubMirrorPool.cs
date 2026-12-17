@@ -5,9 +5,15 @@ using System.Text.Json;
 
 namespace 烧录上位机程序.Services.Downloads;
 
+/// <summary>GitHub API 查询结果；FromOfficial 为 true 表示取自 api.github.com 直连。释放时释放 Document。</summary>
+public sealed record GitHubApiResult(JsonDocument Document, bool FromOfficial) : IDisposable
+{
+    public void Dispose() => Document.Dispose();
+}
+
 /// <summary>GitHub 公共前缀代理节点池：内置兜底节点 + MirrorHub 在线节点（6 小时本地缓存）。
 /// 代理 URL 形如 {mirror}/{github_url}。公共代理是不可信第三方：节点仅收 https，
-/// 内容可信度由上层（尺寸多数表决 / SHA256SUMS 校验）兜底。传输经 IDownloadTransport 注入。</summary>
+/// 内容可信度由上层兜底：校验值与期望大小只采信官方直连取得的（API digest / SHA256SUMS / 直连实测尺寸），镜像间仅做尺寸表决。传输经 IDownloadTransport 注入。</summary>
 public sealed class GitHubMirrorPool
 {
     private const long CacheTtlSeconds = 6 * 3600;
@@ -105,7 +111,12 @@ public sealed class GitHubMirrorPool
 
     /// <summary>经 API 镜像链取 GitHub API JSON；官方直连 404 视为"不存在"直接返回 null，
     /// 其余失败切换下一镜像；全部失败返回 null。返回的 JsonDocument 由调用方释放。</summary>
-    public async Task<JsonDocument?> FetchApiAsync(string apiPath, CancellationToken cancellationToken = default)
+    public async Task<JsonDocument?> FetchApiAsync(string apiPath, CancellationToken cancellationToken = default) =>
+        (await FetchApiResultAsync(apiPath, cancellationToken).ConfigureAwait(false))?.Document;
+
+    /// <summary>同 FetchApiAsync，并标明结果是否来自官方直连：镜像返回的内容（尤其 asset.digest）不可信，
+    /// 镜像可同时供给篡改文件与匹配的校验值。</summary>
+    public async Task<GitHubApiResult?> FetchApiResultAsync(string apiPath, CancellationToken cancellationToken = default)
     {
         var target = $"https://api.github.com{apiPath}";
         foreach (var mirror in ApiMirrors)
@@ -121,7 +132,7 @@ public sealed class GitHubMirrorPool
                 if (response.StatusCode == 404 && mirror.Length == 0) return null;
                 if (response.StatusCode is < 200 or > 299) continue;
                 var payload = await ReadCappedAsync(response.Content, cts.Token).ConfigureAwait(false);
-                return JsonDocument.Parse(payload);
+                return new GitHubApiResult(JsonDocument.Parse(payload), FromOfficial: mirror.Length == 0);
             }
             catch (Exception error) when (error is DownloadTransportException or JsonException
                 || (error is OperationCanceledException && !cancellationToken.IsCancellationRequested))

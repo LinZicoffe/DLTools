@@ -244,6 +244,74 @@ public class DownloadEngineTests : IDisposable
     }
 
     [Fact]
+    public async Task ExpectedTotalBytes_CandidateReportingOtherSize_FailsOverWithoutDownloadingIt()
+    {
+        var data = TestData(3 * 1024 * 1024);
+        var tampered = new LoggedSegmentServer(TestData(3 * 1024 * 1024 + 1));
+        var honest = new LoggedSegmentServer(data);
+        var transport = new FakeDownloadTransport((request, _) => Task.FromResult(
+            request.Url.Contains("mirror") ? honest.Serve(request) : tampered.Serve(request)));
+        var destination = Path.Combine(_workspace.Root, "out");
+        Directory.CreateDirectory(destination);
+
+        var result = await CreateEngine(transport).DownloadAsync(new DownloadOptions
+        {
+            Url = "http://8.8.8.8/fw.bin",
+            DestinationDirectory = destination,
+            Connections = 2,
+            ExpectedTotalBytes = data.Length,
+            MirrorUrls = ["http://8.8.8.8/mirror/fw.bin"]
+        }, _ => Task.CompletedTask, CancellationToken.None);
+
+        Assert.True(result.Completed, result.Error);
+        Assert.Equal(data, await File.ReadAllBytesAsync(result.FilePath!));
+        Assert.Empty(tampered.SnapshotRanges()); // 只探测、未下载任何分段
+    }
+
+    [Fact]
+    public async Task ExpectedTotalBytes_ResponseWithoutContentLengthEndingEarly_FailsInsteadOfCommitting()
+    {
+        var data = TestData(512 * 1024);
+        var truncated = data[..^100];
+        var transport = new FakeDownloadTransport((_, _) => Task.FromResult(new TransportResponse(
+            200, "application/octet-stream", "", "", null, null, "", null, new MemoryStream(truncated))));
+        var destination = Path.Combine(_workspace.Root, "out");
+        Directory.CreateDirectory(destination);
+
+        var result = await CreateEngine(transport).DownloadAsync(new DownloadOptions
+        {
+            Url = "http://8.8.8.8/fw.bin",
+            DestinationDirectory = destination,
+            ExpectedTotalBytes = data.Length
+        }, _ => Task.CompletedTask, CancellationToken.None);
+
+        Assert.False(result.Completed);
+        Assert.Contains("文件大小不符", result.Error);
+        Assert.False(File.Exists(Path.Combine(destination, "fw.bin")));
+    }
+
+    [Fact]
+    public async Task ExpectedTotalBytes_ResponseWithoutContentLengthRunningLong_StopsAtTheLimit()
+    {
+        var oversized = TestData(512 * 1024);
+        var transport = new FakeDownloadTransport((_, _) => Task.FromResult(new TransportResponse(
+            200, "application/octet-stream", "", "", null, null, "", null, new MemoryStream(oversized))));
+        var destination = Path.Combine(_workspace.Root, "out");
+        Directory.CreateDirectory(destination);
+
+        var result = await CreateEngine(transport).DownloadAsync(new DownloadOptions
+        {
+            Url = "http://8.8.8.8/fw.bin",
+            DestinationDirectory = destination,
+            ExpectedTotalBytes = 100 * 1024
+        }, _ => Task.CompletedTask, CancellationToken.None);
+
+        Assert.False(result.Completed);
+        Assert.Contains("超过期望", result.Error);
+        Assert.False(File.Exists(Path.Combine(destination, "fw.bin")));
+    }
+
+    [Fact]
     public async Task StalledSegment_WatchdogRetriesThenSucceeds()
     {
         var data = TestData(3 * 1024 * 1024);

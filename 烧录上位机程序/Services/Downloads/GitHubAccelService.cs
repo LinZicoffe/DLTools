@@ -11,7 +11,11 @@ using 烧录上位机程序.Models.Downloads;
 namespace 烧录上位机程序.Services.Downloads;
 
 /// <summary>解析出的 GitHub 可下载资产。Size 为 0 表示解析阶段未知（测速阶段按多数表决补全）。</summary>
-public sealed record GitHubAsset(string Url, string FileName, long Size, string Sha256);
+/// <summary>SizeTrusted：Size 取自官方 API 直连或官方直连实测，测速时以它为准而非节点多数表决，并作为下载引擎的期望大小。</summary>
+public sealed record GitHubAsset(string Url, string FileName, long Size, string Sha256, bool SizeTrusted = false);
+
+/// <summary>测速结果；VerifiedSize 大于 0 表示经可信来源确认的文件大小（官方 API 或官方直连实测），0 表示未知。</summary>
+internal sealed record GitHubProbeResult(IReadOnlyList<GitHubCandidate> Ranked, long VerifiedSize);
 
 /// <summary>测速候选节点。Mirror 为空串表示官方直连；TtfbMs 为探活首字节耗时，SpeedBps 为稳态吞吐。</summary>
 public sealed class GitHubCandidate
@@ -101,10 +105,16 @@ public sealed partial class GitHubAccelService
         var mirrors = await _pool.LoadAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
         report?.Invoke("正在解析 GitHub 链接（经 API 镜像查询 Release 信息）…");
         var asset = await ResolveAsync(link, mirrors, cancellationToken).ConfigureAwait(false);
-        var ranked = await ProbeAsync(asset.Url, mirrors, cancellationToken, report).ConfigureAwait(false);
-        // 解析阶段未知尺寸时用存活节点报告的尺寸补全（存活者已通过多数表决，取任一非零报告即可）
-        var measuredSize = ranked.FirstOrDefault(item => item.TotalSize > 0)?.TotalSize ?? 0;
-        if (asset.Size == 0 && measuredSize > 0) asset = asset with { Size = measuredSize };
+        var (ranked, verifiedSize) = await ProbeWithSizeAsync(asset.Url, mirrors, cancellationToken, report,
+            asset.SizeTrusted ? asset.Size : 0).ConfigureAwait(false);
+        // 镜像 API 给出的尺寸与官方直连实测不符：API 镜像在说谎（可能与下载镜像串通），停止而不是择一采信
+        if (!asset.SizeTrusted && asset.Size > 0 && verifiedSize > 0 && asset.Size != verifiedSize)
+            throw new DownloadTransportException(
+                $"Release 信息给出的文件大小（{asset.Size} 字节）与官方直连实测（{verifiedSize} 字节）不一致，可能被篡改，已停止。请关闭加速改用官方直连。",
+                terminal: true);
+        if (verifiedSize > 0) asset = asset with { Size = verifiedSize, SizeTrusted = true };
+        else if (asset.Size == 0 && ranked.FirstOrDefault(item => item.TotalSize > 0) is { } reported)
+            asset = asset with { Size = reported.TotalSize }; // 仅供展示：镜像表决结果，不作为期望大小
         var options = BuildOptions(asset, ranked, destinationDirectory, connections, maxRateKBps, startPaused, userSha256);
         return new GitHubAccelPlan(asset, ranked, options);
     }
@@ -127,6 +137,8 @@ public sealed partial class GitHubAccelService
             Connections = connections,
             MaxRateKBps = maxRateKBps,
             ExpectedSha256 = expected,
+            // 只有可信尺寸才交给引擎强制：镜像 API 与下载镜像串通时，不可信尺寸会让诚实节点被判不符
+            ExpectedTotalBytes = asset.SizeTrusted && asset.Size > 0 ? asset.Size : null,
             StartPaused = startPaused,
             EnforcePublicHttps = true
         };
@@ -167,9 +179,10 @@ public sealed partial class GitHubAccelService
         {
             var picked = PickAsset(release.Assets);
             EnsureOwnedAssetUrl(picked.DownloadUrl, link.Owner, link.Repo, link.Tag);
+            // 仅官方直连的 API 结果提供可信 digest 与尺寸；镜像结果的 digest 已在解析时丢弃
             var digest = picked.Digest.Length == 64 ? picked.Digest
-                : await FetchChecksumFileAsync(release.Assets, picked.Name, link.Owner, link.Repo, mirrors, cancellationToken).ConfigureAwait(false);
-            return new GitHubAsset(picked.DownloadUrl, picked.Name, picked.Size, digest);
+                : await FetchChecksumFileAsync(release.Assets, picked, link.Owner, link.Repo, cancellationToken).ConfigureAwait(false);
+            return new GitHubAsset(picked.DownloadUrl, picked.Name, picked.Size, digest, SizeTrusted: release.FromOfficial);
         }
         if (link.Kind == GitHubLinkKind.Repo)
         {
@@ -316,28 +329,30 @@ public sealed partial class GitHubAccelService
 
     private async Task<ReleaseInfo?> FetchLatestReleaseAsync(string owner, string repo, CancellationToken cancellationToken)
     {
-        using var latest = await _pool.FetchApiAsync($"/repos/{owner}/{repo}/releases/latest", cancellationToken).ConfigureAwait(false);
-        var release = ParseRelease(latest?.RootElement ?? default);
+        using var latest = await _pool.FetchApiResultAsync($"/repos/{owner}/{repo}/releases/latest", cancellationToken).ConfigureAwait(false);
+        var release = ParseRelease(latest?.Document.RootElement ?? default, latest?.FromOfficial == true);
         if (release is not null && release.Assets.Count > 0) return release;
         // latest 无正式版（仅预发布）：兜底取 releases 列表第一条
-        using var list = await _pool.FetchApiAsync($"/repos/{owner}/{repo}/releases", cancellationToken).ConfigureAwait(false);
-        if (list is null || list.RootElement.ValueKind != JsonValueKind.Array || list.RootElement.GetArrayLength() == 0)
+        using var list = await _pool.FetchApiResultAsync($"/repos/{owner}/{repo}/releases", cancellationToken).ConfigureAwait(false);
+        var root = list?.Document.RootElement ?? default;
+        if (root.ValueKind != JsonValueKind.Array || root.GetArrayLength() == 0)
             return release;
-        var first = ParseRelease(list.RootElement[0]);
+        var first = ParseRelease(root[0], list!.FromOfficial);
         return first is not null && first.Assets.Count > 0 ? first : release;
     }
 
     private async Task<ReleaseInfo?> FetchReleaseAsync(string owner, string repo, string tag, CancellationToken cancellationToken)
     {
-        using var document = await _pool.FetchApiAsync($"/repos/{owner}/{repo}/releases/tags/{tag}", cancellationToken).ConfigureAwait(false);
-        return ParseRelease(document?.RootElement ?? default);
+        using var result = await _pool.FetchApiResultAsync($"/repos/{owner}/{repo}/releases/tags/{tag}", cancellationToken).ConfigureAwait(false);
+        return ParseRelease(result?.Document.RootElement ?? default, result?.FromOfficial == true);
     }
 
+    /// <summary>附件直链的校验值只认官方直连 API：镜像可同时供给篡改文件与匹配的 digest。</summary>
     private async Task<string> FindAssetDigestAsync(string owner, string repo, string tag, string fileName,
         CancellationToken cancellationToken)
     {
-        using var document = await _pool.FetchApiAsync($"/repos/{owner}/{repo}/releases/tags/{tag}", cancellationToken).ConfigureAwait(false);
-        var release = ParseRelease(document?.RootElement ?? default);
+        using var result = await _pool.FetchApiResultAsync($"/repos/{owner}/{repo}/releases/tags/{tag}", cancellationToken).ConfigureAwait(false);
+        var release = ParseRelease(result?.Document.RootElement ?? default, result?.FromOfficial == true);
         return release?.Assets.FirstOrDefault(asset =>
             string.Equals(asset.Name, fileName, StringComparison.OrdinalIgnoreCase) && DigestValid(asset.Digest))?.Digest ?? "";
     }
@@ -352,50 +367,52 @@ public sealed partial class GitHubAccelService
         return "";
     }
 
-    /// <summary>Release 附带 SHA256SUMS 类文件时经镜像抓取并按文件名取校验值（API 镜像无 digest 时的次选来源）。</summary>
-    private async Task<string> FetchChecksumFileAsync(IReadOnlyList<ReleaseAsset> assets, string fileName,
-        string owner, string repo, IReadOnlyList<string> mirrors, CancellationToken cancellationToken)
+    /// <summary>Release 附带 SHA256SUMS 类文件时经官方直连抓取并按文件名取校验值（API 无可信 digest 时的次选来源）。
+    /// 只走直连：校验值经镜像抓取时镜像可同时供给篡改文件与匹配的校验值，"校验通过"就成了虚假保证；直连不通则按无校验值处理。</summary>
+    private async Task<string> FetchChecksumFileAsync(IReadOnlyList<ReleaseAsset> assets, ReleaseAsset picked,
+        string owner, string repo, CancellationToken cancellationToken)
     {
+        var fileName = picked.Name;
         var checksumAsset = assets.FirstOrDefault(asset =>
             asset.Name.Contains("sha256", StringComparison.OrdinalIgnoreCase) && asset.Size is > 0 and < 256 * 1024);
         if (checksumAsset is null) return "";
         try { EnsureOwnedAssetUrl(checksumAsset.DownloadUrl, owner, repo); }
         catch (DownloadTransportException) { return ""; } // 校验文件地址异常：不抓取，按无校验值处理
+        // 校验文件须与所选资产同属一个 Release 目录：镜像 API 可把它指向同仓库旧版本的 SHA256SUMS（同名文件哈希不同）
+        if (!string.Equals(ReleaseDirectoryOf(checksumAsset.DownloadUrl), ReleaseDirectoryOf(picked.DownloadUrl), StringComparison.Ordinal))
+            return "";
 
-        // 官方直连优先：校验值经镜像抓取时镜像可自供 digest，"校验通过"就成了虚假保证。
-        // 镜像须经与测速相同的准入 + 公网校验：这些首跳请求同样不经传输层首跳校验
-        var safeMirrors = await FilterSafeMirrorsAsync(mirrors.Take(8), cancellationToken).ConfigureAwait(false);
-        foreach (var mirror in Enumerable.Repeat("", 1).Concat(safeMirrors.Take(4)))
+        cancellationToken.ThrowIfCancellationRequested();
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        cts.CancelAfter(ChecksumTimeout);
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            cts.CancelAfter(ChecksumTimeout);
-            try
+            await using var response = await _transport.SendAsync(
+                new TransportRequest(checksumAsset.DownloadUrl, null, null, null, EnforcePublicHttps: true), cts.Token).ConfigureAwait(false);
+            if (response.StatusCode is < 200 or > 299
+                || response.ContentType.Contains("text/html", StringComparison.OrdinalIgnoreCase)) return "";
+            var text = Encoding.UTF8.GetString(await ReadCappedAsync(response.Content, 256 * 1024, cts.Token).ConfigureAwait(false));
+            foreach (var line in text.Split('\n'))
             {
-                await using var response = await _transport.SendAsync(
-                    new TransportRequest(GitHubMirrorPool.BuildProxyUrl(mirror, checksumAsset.DownloadUrl), null, null, null,
-                        EnforcePublicHttps: true), cts.Token).ConfigureAwait(false);
-                if (response.StatusCode is < 200 or > 299
-                    || response.ContentType.Contains("text/html", StringComparison.OrdinalIgnoreCase)) continue;
-                var text = Encoding.UTF8.GetString(await ReadCappedAsync(response.Content, 256 * 1024, cts.Token).ConfigureAwait(false));
-                foreach (var line in text.Split('\n'))
-                {
-                    var match = ChecksumLineRegex().Match(line);
-                    if (match.Success
-                        && string.Equals(Path.GetFileName(match.Groups[2].Value.Trim()), fileName, StringComparison.OrdinalIgnoreCase))
-                        return match.Groups[1].Value.ToLowerInvariant();
-                }
+                var match = ChecksumLineRegex().Match(line);
+                if (match.Success
+                    && string.Equals(Path.GetFileName(match.Groups[2].Value.Trim()), fileName, StringComparison.OrdinalIgnoreCase))
+                    return match.Groups[1].Value.ToLowerInvariant();
             }
-            catch (Exception error) when (error is DownloadTransportException or IOException
-                || (error is OperationCanceledException && !cancellationToken.IsCancellationRequested))
-            {
-                // 该镜像取不到校验文件，换下一个
-            }
+        }
+        catch (Exception error) when (error is DownloadTransportException or IOException
+            || (error is OperationCanceledException && !cancellationToken.IsCancellationRequested))
+        {
+            // 直连取不到校验文件：按无校验值处理
         }
         return "";
     }
 
-    private static ReleaseInfo? ParseRelease(JsonElement root)
+    private static string ReleaseDirectoryOf(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri.AbsolutePath[..(uri.AbsolutePath.LastIndexOf('/') + 1)] : url;
+
+    /// <summary>fromOfficial 为 false（镜像供给）时丢弃 digest：镜像可同时供给篡改文件与匹配的校验值。</summary>
+    private static ReleaseInfo? ParseRelease(JsonElement root, bool fromOfficial)
     {
         if (root.ValueKind != JsonValueKind.Object
             || !root.TryGetProperty("assets", out var assets) || assets.ValueKind != JsonValueKind.Array)
@@ -413,9 +430,9 @@ public sealed partial class GitHubAccelService
             var digestText = StringProperty(element, "digest");
             var digest = digestText.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase)
                 ? digestText["sha256:".Length..].ToLowerInvariant() : "";
-            list.Add(new ReleaseAsset(name, size, url, DigestValid(digest) ? digest : ""));
+            list.Add(new ReleaseAsset(name, size, url, fromOfficial && DigestValid(digest) ? digest : ""));
         }
-        return new ReleaseInfo(list);
+        return new ReleaseInfo(list, fromOfficial);
     }
 
     private static bool DigestValid(string digest) =>
@@ -428,9 +445,17 @@ public sealed partial class GitHubAccelService
 
     /// <summary>两阶段测速，返回已测稳态的候选在前、按稳态速度降序（含官方直连）。全部不可用返回空列表。
     /// 阶段 1：并发 64KiB 探活，淘汰失效节点与返回网页的错误页节点，并按探活耗时取低延迟前 10 名；
-    /// 阶段 2：跳过 256KiB 慢启动预热测稳态吞吐。节点报告的文件大小做多数表决（平票偏直连），与众数不一致的节点剔除。</summary>
+    /// 阶段 2：跳过 256KiB 慢启动预热测稳态吞吐。尺寸规则见 ProbeWithSizeAsync。</summary>
     public async Task<IReadOnlyList<GitHubCandidate>> ProbeAsync(string assetUrl, IReadOnlyList<string> mirrors,
-        CancellationToken cancellationToken = default, Action<string>? report = null)
+        CancellationToken cancellationToken = default, Action<string>? report = null, long trustedSize = 0) =>
+        (await ProbeWithSizeAsync(assetUrl, mirrors, cancellationToken, report, trustedSize).ConfigureAwait(false)).Ranked;
+
+    /// <summary>测速并给出可信尺寸。参考尺寸可信（trustedSize 来自官方 API，或官方直连存活且报告了大小）时严格比对：
+    /// 不报大小或大小不符的节点一律剔除，VerifiedSize 即该尺寸。否则只能做镜像间多数表决（平票偏直连）：
+    /// 不报大小的节点保留——源码 zip 等场景下直连与正常镜像本就不报大小，剔除它们会让单个报大小的恶意镜像独占候选；
+    /// 此时 VerifiedSize 为 0，表决结果不作为下载引擎的期望大小。阶段 2 报告的大小同样复核，不能覆盖阶段 1 的表决。</summary>
+    internal async Task<GitHubProbeResult> ProbeWithSizeAsync(string assetUrl, IReadOnlyList<string> mirrors,
+        CancellationToken cancellationToken = default, Action<string>? report = null, long trustedSize = 0)
     {
         var hashIndex = assetUrl.IndexOf('#');
         if (hashIndex >= 0) assetUrl = assetUrl[..hashIndex]; // 片段拼进代理 URL 会被截断，先剥掉
@@ -456,12 +481,17 @@ public sealed partial class GitHubAccelService
             });
             await Task.WhenAll(tasks).ConfigureAwait(false);
         }
-        if (alive.Count == 0) return [];
+        if (alive.Count == 0) return new GitHubProbeResult([], 0);
 
-        var majoritySize = MajoritySize(alive);
-        var consistent = alive.Where(item => item.TotalSize <= 0 || item.TotalSize == majoritySize).ToList();
-        if (consistent.Count == 0) return [];
-        if (majoritySize > 0 && majoritySize < SmallFileBytes) return Rank(consistent);
+        var directSize = alive.FirstOrDefault(item => item.Mirror.Length == 0)?.TotalSize ?? 0;
+        var verifiedSize = trustedSize > 0 ? trustedSize : directSize;
+        var majoritySize = verifiedSize > 0 ? verifiedSize : MajoritySize(alive);
+        bool Consistent(GitHubCandidate item) => verifiedSize > 0
+            ? item.TotalSize == verifiedSize
+            : item.TotalSize <= 0 || item.TotalSize == majoritySize;
+        var consistent = alive.Where(Consistent).ToList();
+        if (consistent.Count == 0) return new GitHubProbeResult([], verifiedSize);
+        if (majoritySize > 0 && majoritySize < SmallFileBytes) return new GitHubProbeResult(Rank(consistent), verifiedSize);
 
         var top = consistent.OrderBy(item => item.TtfbMs).Take(SteadyTop).ToList();
         if (top.All(item => item.Mirror.Length > 0)
@@ -477,7 +507,8 @@ public sealed partial class GitHubAccelService
             });
             await Task.WhenAll(tasks).ConfigureAwait(false);
         }
-        return Rank(consistent);
+        // 阶段 1 无人报大小时不复核：此时大小仅供展示，复核只会把阶段 2 才报大小的诚实节点（含直连）误剔
+        return new GitHubProbeResult(Rank(majoritySize > 0 ? consistent.Where(Consistent) : consistent), verifiedSize);
     }
 
     /// <summary>未进阶段 2 或稳态测量数据不足的候选保留阶段 1 的 64KiB 突发速度，与稳态不可比：已测稳态者一律排前。</summary>
@@ -640,7 +671,7 @@ public sealed partial class GitHubAccelService
         DownloadUrlGuard.IsPublicAddress(address) || DownloadUrlGuard.IsBenchmarkRange(address);
 
     internal sealed record ReleaseAsset(string Name, long Size, string DownloadUrl, string Digest);
-    private sealed record ReleaseInfo(List<ReleaseAsset> Assets);
+    private sealed record ReleaseInfo(List<ReleaseAsset> Assets, bool FromOfficial);
 
     [GeneratedRegex(@"^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")]
     private static partial Regex ChecksumLineRegex();

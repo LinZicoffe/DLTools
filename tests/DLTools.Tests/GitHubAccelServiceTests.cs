@@ -255,7 +255,71 @@ public class GitHubAccelServiceTests : IDisposable
         Assert.Equal("tool-windows-x64.exe", asset.FileName);
         Assert.Equal(30_000_000, asset.Size);
         Assert.Equal(Digest, asset.Sha256);
+        Assert.True(asset.SizeTrusted); // 官方直连 API
         Assert.Contains("/releases/latest", transport.SnapshotRequests()[0].Url);
+    }
+
+    [Fact]
+    public async Task Resolve_ApiOnlyViaMirror_IgnoresMirrorDigestAndNeverFetchesChecksumViaMirror()
+    {
+        var transport = new FakeDownloadTransport((request, _) =>
+        {
+            if (request.Url.StartsWith("https://api.github.com/")) return Task.FromResult(FakeDownloadTransport.Status(503)); // 官方 API 不通
+            if (request.Url.Contains("/releases/latest"))
+                return Task.FromResult(Json(Release(("tool.exe", 1000, "sha256:" + Digest), ("SHA256SUMS.txt", 90, ""))));
+            if (request.Url.StartsWith("https://github.com/")) return Task.FromResult(FakeDownloadTransport.Status(503)); // 直连校验文件也不通
+            if (request.Url.EndsWith("SHA256SUMS.txt")) return Task.FromResult(Json($"{Digest}  tool.exe\n"));
+            return Task.FromResult(NotFound());
+        });
+        var service = new GitHubAccelService(transport,
+            new GitHubMirrorPool(transport, Path.Combine(_workspace.Root, "cache.json"), () => 1_000_000), Clock, _ => []);
+
+        var asset = await service.ResolveAsync(GitHubUrlParser.Parse("https://github.com/owner/repo/releases/latest"),
+            ["https://m.example.com"]);
+
+        Assert.Equal("tool.exe", asset.FileName);
+        Assert.Equal("", asset.Sha256);   // 镜像供给的 digest 不可信
+        Assert.False(asset.SizeTrusted);
+        Assert.DoesNotContain(transport.SnapshotRequests(), request =>
+            request.Url.EndsWith("SHA256SUMS.txt") && !request.Url.StartsWith("https://github.com/"));
+    }
+
+    [Fact]
+    public async Task Resolve_ChecksumFileFromAnotherRelease_IsNotFetched()
+    {
+        const string release = """
+            {"tag_name":"v1","assets":[
+              {"name":"tool.exe","size":1000,"browser_download_url":"https://github.com/owner/repo/releases/download/v1/tool.exe"},
+              {"name":"SHA256SUMS.txt","size":90,"browser_download_url":"https://github.com/owner/repo/releases/download/v0.9/SHA256SUMS.txt"}
+            ]}
+            """;
+        var transport = new FakeDownloadTransport((request, _) => Task.FromResult(
+            request.Url.Contains("/releases/latest") ? Json(release)
+            : request.Url.EndsWith("SHA256SUMS.txt") ? Json($"{Digest}  tool.exe\n")
+            : NotFound()));
+        var service = new GitHubAccelService(transport,
+            new GitHubMirrorPool(transport, Path.Combine(_workspace.Root, "cache.json"), () => 1_000_000), Clock, _ => []);
+
+        var asset = await service.ResolveAsync(GitHubUrlParser.Parse("https://github.com/owner/repo/releases/latest"), []);
+
+        Assert.Equal("", asset.Sha256);
+        Assert.DoesNotContain(transport.SnapshotRequests(), request => request.Url.EndsWith("SHA256SUMS.txt"));
+    }
+
+    [Fact]
+    public async Task Resolve_DirectLinkWhoseDigestOnlyComesFromMirror_HasNoChecksum()
+    {
+        var transport = new FakeDownloadTransport((request, _) => Task.FromResult(
+            request.Url.StartsWith("https://api.github.com/") ? FakeDownloadTransport.Status(503)
+            : request.Url.Contains("/releases/tags/v1")
+                ? Json(Release((AssetUrl.Substring(AssetUrl.LastIndexOf('/') + 1), 1000, "sha256:" + Digest)))
+                : NotFound()));
+        var service = new GitHubAccelService(transport,
+            new GitHubMirrorPool(transport, Path.Combine(_workspace.Root, "cache.json"), () => 1_000_000), Clock, _ => []);
+
+        var asset = await service.ResolveAsync(GitHubUrlParser.Parse(AssetUrl), []);
+
+        Assert.Equal("", asset.Sha256);
     }
 
     [Fact]
@@ -527,6 +591,93 @@ public class GitHubAccelServiceTests : IDisposable
         Assert.Contains(ranked, item => item.Mirror == "https://honest.example.com");
     }
 
+    private static TransportResponse WithoutLength(TransportRequest request) =>
+        new(200, "application/octet-stream", "", "", null, null, "", null, new MemoryStream(Big));
+
+    [Fact]
+    public async Task Probe_DirectReportsSize_NodeNotReportingSizeIsDropped()
+    {
+        var transport = new FakeDownloadTransport((request, _) => Task.FromResult(
+            request.Url.StartsWith("https://nosize.example.com/") ? WithoutLength(request) : Serving(Total, Big.Length, request)));
+        var service = new GitHubAccelService(transport,
+            new GitHubMirrorPool(transport, Path.Combine(_workspace.Root, "cache.json"), () => 1_000_000), Clock, _ => []);
+
+        var result = await service.ProbeWithSizeAsync(AssetUrl, ["https://honest.example.com", "https://nosize.example.com"]);
+
+        Assert.DoesNotContain(result.Ranked, item => item.Mirror == "https://nosize.example.com");
+        Assert.Contains(result.Ranked, item => item.Mirror == "https://honest.example.com");
+        Assert.Equal(Total, result.VerifiedSize); // 官方直连实测
+    }
+
+    [Fact]
+    public async Task Probe_DirectWithoutSize_SingleSizedMirrorCannotEvictOthers()
+    {
+        // 源码 zip 场景：codeload 直连与正常镜像都不报大小，恶意镜像报一个大小不能借此独占候选
+        var transport = new FakeDownloadTransport((request, _) => Task.FromResult(
+            request.Url.StartsWith("https://evil.example.com/") ? Serving(Total, Big.Length, request) : WithoutLength(request)));
+        var service = new GitHubAccelService(transport,
+            new GitHubMirrorPool(transport, Path.Combine(_workspace.Root, "cache.json"), () => 1_000_000), Clock, _ => []);
+
+        var result = await service.ProbeWithSizeAsync(AssetUrl, ["https://honest.example.com", "https://evil.example.com"]);
+
+        Assert.Contains(result.Ranked, item => item.Mirror == "");
+        Assert.Contains(result.Ranked, item => item.Mirror == "https://honest.example.com");
+        Assert.Equal(0, result.VerifiedSize); // 镜像报告的大小不作为期望大小
+    }
+
+    [Fact]
+    public async Task Probe_SizeChangedInSteadyStage_NodeIsDropped()
+    {
+        var transport = new FakeDownloadTransport((request, _) => Task.FromResult(
+            request.Url.StartsWith("https://flip.example.com/") && request.RangeEnd != 65535
+                ? Serving(Total + 7, Big.Length, request)   // 探活报真实大小，稳态请求改口
+                : Serving(Total, Big.Length, request)));
+        var service = new GitHubAccelService(transport,
+            new GitHubMirrorPool(transport, Path.Combine(_workspace.Root, "cache.json"), () => 1_000_000), Clock, _ => []);
+
+        var result = await service.ProbeWithSizeAsync(AssetUrl, ["https://flip.example.com", "https://honest.example.com"]);
+
+        Assert.DoesNotContain(result.Ranked, item => item.Mirror == "https://flip.example.com");
+        Assert.All(result.Ranked, item => Assert.Equal(Total, item.TotalSize));
+    }
+
+    [Fact]
+    public void BuildOptions_UntrustedAssetSize_IsNotEnforcedByEngine()
+    {
+        var ranked = new[] { new GitHubCandidate { Mirror = "", Url = AssetUrl, TtfbMs = 10, TotalSize = Total } };
+
+        var untrusted = GitHubAccelService.BuildOptions(new GitHubAsset(AssetUrl, "a.exe", Total, ""), ranked, _workspace.Root);
+        var trusted = GitHubAccelService.BuildOptions(new GitHubAsset(AssetUrl, "a.exe", Total, "", SizeTrusted: true), ranked, _workspace.Root);
+
+        Assert.Null(untrusted.ExpectedTotalBytes);
+        Assert.Equal(Total, trusted.ExpectedTotalBytes);
+    }
+
+    [Fact]
+    public async Task Probe_NoNodeReportsSize_KeepsAllAlive()
+    {
+        var transport = new FakeDownloadTransport((request, _) => Task.FromResult(WithoutLength(request)));
+        var service = new GitHubAccelService(transport,
+            new GitHubMirrorPool(transport, Path.Combine(_workspace.Root, "cache.json"), () => 1_000_000), Clock, _ => []);
+
+        var ranked = await service.ProbeAsync(AssetUrl, ["https://m.example.com"]);
+
+        Assert.Equal(2, ranked.Count);
+    }
+
+    [Fact]
+    public async Task Probe_TrustedSize_OverridesMajorityOfMirrors()
+    {
+        var transport = new FakeDownloadTransport((request, _) => Task.FromResult(
+            request.Url == AssetUrl ? Serving(Total, Big.Length, request) : Serving(Total + 1, Big.Length, request)));
+        var service = new GitHubAccelService(transport,
+            new GitHubMirrorPool(transport, Path.Combine(_workspace.Root, "cache.json"), () => 1_000_000), Clock, _ => []);
+
+        var ranked = await service.ProbeAsync(AssetUrl, ["https://a.example.com", "https://b.example.com"], trustedSize: Total);
+
+        Assert.Equal([""], ranked.Select(item => item.Mirror)); // 两个镜像串通报同一错误尺寸也不能胜出
+    }
+
     [Fact]
     public async Task Probe_SmallFile_SkipsSteadyStage()
     {
@@ -610,10 +761,33 @@ public class GitHubAccelServiceTests : IDisposable
         Assert.Equal("https://ghfast.top/" + AssetUrl, plan.Options.Url);
         Assert.Equal(AssetUrl, plan.Options.MirrorUrls[0]); // 官方直连作为 failover
         Assert.Equal(Digest, plan.Options.ExpectedSha256);
+        Assert.Equal(Total, plan.Options.ExpectedTotalBytes);
         Assert.Equal("app-windows-x64.exe", plan.Options.FileNameOverride);
         Assert.Equal(8, plan.Options.Connections);
         Assert.True(plan.Options.StartPaused);
         Assert.True(plan.Options.EnforcePublicHttps);
+    }
+
+    [Fact]
+    public async Task PlanAsync_MirrorApiSizeDisagreesWithNodes_StopsTerminally()
+    {
+        var transport = new FakeDownloadTransport((request, _) =>
+        {
+            if (request.Url.Contains("jsdelivr") || request.Url.Contains("github.io")) return Task.FromResult(Json(HubEmpty));
+            if (request.Url.StartsWith("https://api.github.com/")) return Task.FromResult(FakeDownloadTransport.Status(503));
+            if (request.Url.Contains("/releases/latest"))
+                return Task.FromResult(Json(Release(("app-windows-x64.exe", 12345, "")))); // 镜像 API 给出的尺寸
+            if (request.Url == AssetUrl) return Task.FromResult(Serving(Total, Big.Length, request));
+            return Task.FromResult(FakeDownloadTransport.Status(500));
+        });
+        var service = new GitHubAccelService(transport,
+            new GitHubMirrorPool(transport, Path.Combine(_workspace.Root, "cache.json"), () => 1_000_000), Clock, _ => []);
+
+        var error = await Assert.ThrowsAsync<DownloadTransportException>(() =>
+            service.PlanAsync("https://github.com/owner/repo/releases/latest", _workspace.Root));
+
+        Assert.True(error.Terminal);
+        Assert.Contains("不一致", error.Message);
     }
 
     [Fact]

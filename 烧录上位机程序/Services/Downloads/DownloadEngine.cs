@@ -157,6 +157,10 @@ public sealed class DownloadEngine
         if (probe.StatusCode == 200 && probe.ContentType.Contains("text/html", StringComparison.OrdinalIgnoreCase)
             && !HasExplicitFileName(state.Options, probe))
             throw new DownloadTransportException("服务器返回网页而非文件，可能地址已失效、需要登录或被防盗链拦截。");
+        if (state.Options.ExpectedTotalBytes is > 0 && probe.TotalLength is > 0 and var reported
+            && reported != state.Options.ExpectedTotalBytes.Value)
+            throw new DownloadTransportException(
+                $"该地址报告的文件大小（{reported} 字节）与期望（{state.Options.ExpectedTotalBytes.Value} 字节）不符，可能被篡改或替换。");
 
         var fileName = state.DecidedFileName ?? ResolveFileName(state.Options, probe, candidateUrl);
         state.DecidedFileName = fileName; // 首个候选定名后供 failover 复用，保证续传记录/落盘名跨镜像一致
@@ -621,7 +625,7 @@ public sealed class DownloadEngine
         string finalPath, CancellationToken cancellationToken)
     {
         var state = _state!;
-        var expectedTotal = probe.TotalLength;
+        var expectedTotal = probe.TotalLength ?? (state.Options.ExpectedTotalBytes is > 0 ? state.Options.ExpectedTotalBytes : null);
         DownloadJournal.DeleteAll(finalPath); // 清掉可能存在的分段续传记录（布局不兼容）
         var tempPath = DownloadJournal.TempPathFor(finalPath);
         var handle = File.OpenHandle(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, FileOptions.Asynchronous);
@@ -657,6 +661,8 @@ public sealed class DownloadEngine
                     var read = await ReadWithWatchdogAsync(response.Content, buffer, granted, cancellationToken)
                         .ConfigureAwait(false);
                     if (read == 0) break;
+                    if (expectedTotal is { } limit && written + read > limit)
+                        throw new DownloadTransportException($"文件大小不符：已超过期望的 {limit} 字节。");
                     if (!reportedWorking)
                     {
                         reportedWorking = true;

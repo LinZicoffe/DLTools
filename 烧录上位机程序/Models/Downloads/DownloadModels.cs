@@ -22,6 +22,9 @@ public sealed record DownloadOptions
     public int? Connections { get; init; }
     public long? MaxRateKBps { get; init; }
     public string ExpectedSha256 { get; init; } = "";
+    /// <summary>上层已知的文件大小（如 GitHub Release 资产大小）。候选节点探测到的大小与之不符时切换下一个候选；
+    /// 服务器不报 Content-Length 时按它对账，不再读到 EOF 即提交。null 表示未知。</summary>
+    public long? ExpectedTotalBytes { get; init; }
     public bool StartPaused { get; init; }
     /// <summary>镜像清单层填充的备用候选地址；引擎按 Url → MirrorUrls 顺序降级。</summary>
     public IReadOnlyList<string> MirrorUrls { get; init; } = [];
