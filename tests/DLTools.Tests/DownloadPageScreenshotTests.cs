@@ -105,7 +105,8 @@ public class DownloadPageScreenshotTests
                 var formScroll = FindDescendant<ScrollViewer>(page);
                 Assert.NotNull(formScroll);
 
-                // 折叠态：默认窗口下整张新建下载卡片（含 GitHub 开关与两个折叠区标题）直接可见，不需要滚动
+                // 折叠态：任务列表与底部提示不越界；默认窗口下整张新建下载卡片（含 GitHub 开关与两个折叠区标题）直接可见、不需要滚动
+                AssertWithinWindow(page, "PageFooter", window, $"{width}x{height} 折叠态底部提示");
                 if (width == 1280)
                 {
                     Assert.Equal(0, formScroll!.ScrollableHeight);
@@ -115,30 +116,51 @@ public class DownloadPageScreenshotTests
                     await ShootAsync(window, Path.Combine(directory, "download-form-collapsed-1280.png"));
                 }
 
+                // 回归：底部状态文字很长时，表单区上限随底部实际高度缩小——页面不溢出，改为表单内滚动
+                page.ViewModel.StatusText = new string('状', 600);
+                await LayoutAsync(window);
+                var footerPanel = (FrameworkElement)page.FindName("PageFooter")!;
+                Assert.True(formScroll!.ScrollableHeight > 0,
+                    $"{width}x{height} 底部文字变长后表单区应可滚动（MaxHeight={formScroll.MaxHeight:0} ActualHeight={formScroll.ActualHeight:0} "
+                    + $"ExtentHeight={formScroll.ExtentHeight:0} footer={footerPanel.ActualHeight:0}）");
+                AssertWithinWindow(page, "PageFooter", window, $"{width}x{height} 底部文字变长");
+                await ShootAsync(window, Path.Combine(directory, $"download-long-status-{(int)width}.png"));
+                page.ViewModel.StatusText = "";
+                await LayoutAsync(window);
+
                 foreach (var expander in expanders) expander.IsExpanded = true;
+                await Task.Delay(450);                                 // 等 Expander 展开动画结束再测量与截图
                 await LayoutAsync(window);
                 Assert.True(formScroll!.ScrollableHeight > 0, $"{width}x{height} 展开后表单区应可滚动");
                 await ShootAsync(window, Path.Combine(directory, $"download-expanders-expanded-{(int)width}.png"));
 
                 formScroll.ScrollToEnd();
+                await Task.Delay(250);
                 await LayoutAsync(window);
                 await ShootAsync(window, Path.Combine(directory, $"download-expanders-scrolled-{(int)width}.png"));
 
                 // 任务列表与底部提示不随表单滚动，始终完整落在窗口内
+                AssertWithinWindow(page, "PageFooter", window, $"{width}x{height} 展开后底部提示");
                 var taskList = FindDescendant<GroupBox>(page);
                 Assert.NotNull(taskList);
                 Assert.True(BottomWithin(taskList!, window), $"{width}x{height} 任务列表底部应不超过窗口高度");
-                var statusText = FindByAutomationName<TextBlock>(page, "状态提示");
-                Assert.NotNull(statusText);
-                Assert.True(BottomWithin(statusText!, window), $"{width}x{height} 底部提示应完整可见");
 
                 foreach (var expander in expanders) expander.IsExpanded = false;
+                await Task.Delay(450);                                 // 等收起动画结束再进入下一尺寸
             }
         }
         finally
         {
             window.Close(); // 断言失败也不把窗口留在常驻 STA 线程上
         }
+    }
+
+    private static void AssertWithinWindow(FrameworkElement root, string elementName, Window window, string hint)
+    {
+        var element = root.FindName(elementName) as FrameworkElement;
+        Assert.NotNull(element);
+        var bottom = element!.TransformToAncestor(window).Transform(new Point(0, element.ActualHeight)).Y;
+        Assert.True(bottom <= window.ActualHeight, $"{hint} 底部({bottom:0})应不超过窗口高度({window.ActualHeight:0})");
     }
 
     private static bool BottomWithin(FrameworkElement element, Window window) =>

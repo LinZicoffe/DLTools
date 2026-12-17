@@ -1,4 +1,5 @@
 <local:BasePage x:Class="烧录上位机程序.Pages.DownloadPage"
+                x:Name="DownloadPageRoot"
                 Title="高速下载"
                 xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                 xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -14,16 +15,23 @@
             <RowDefinition Height="*" MinHeight="120"/>
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
-        <StackPanel Margin="0,0,0,18">
+        <StackPanel x:Name="PageHeader" Margin="0,0,0,18">
             <TextBlock Text="高速下载" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}"/>
             <TextBlock Text="多连接分段下载固件包与工具链，支持断点续传、限速、镜像清单与 SHA-256 校验。下载可与烧录/打包并行。"
                        Margin="0,6,0,0" Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap"/>
         </StackPanel>
 
-        <!-- 新建下载 / 清单导入 / 下载设置：表单区按内容定高，超过页面可用高度（扣除标题、任务列表最小高度与底部提示）时在区域内滚动，
-             折叠区收起时完整显示，展开后不再把页面顶出可视区 -->
-        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="0,0,0,10"
-                      MaxHeight="{Binding ActualHeight, ElementName=PageRoot, Converter={StaticResource FormAreaMaxHeight}}">
+        <!-- 新建下载 / 清单导入 / 下载设置：表单区按内容定高，超过页面可用高度（扣除标题与底部提示的实际高度、任务列表最小高度与边距）
+             时在区域内滚动——折叠区收起时完整显示，展开后或底部状态文字变长时都不把页面顶出可视区 -->
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="0,0,0,10">
+            <ScrollViewer.MaxHeight>
+                <MultiBinding Converter="{StaticResource FormAreaMaxHeight}">
+                    <!-- 可用高度由页面 code-behind 跟踪承载本页的 Frame 得到（见 DownloadPage.ViewportHeight） -->
+                    <Binding Path="ViewportHeight" ElementName="DownloadPageRoot"/>
+                    <Binding Path="ActualHeight" ElementName="PageHeader"/>
+                    <Binding Path="ActualHeight" ElementName="PageFooter"/>
+                </MultiBinding>
+            </ScrollViewer.MaxHeight>
             <StackPanel>
                     <!-- 新建下载 -->
                     <Border Background="White" BorderBrush="{StaticResource CardBorderBrush}" BorderThickness="1"
@@ -188,7 +196,6 @@
                             </StackPanel>
                         </Border>
                     </Expander>
-
             </StackPanel>
         </ScrollViewer>
 
@@ -258,7 +265,7 @@
             </DataGrid>
         </GroupBox>
 
-        <StackPanel Grid.Row="3">
+        <StackPanel x:Name="PageFooter" Grid.Row="3">
             <TextBlock Text="{Binding StatusText}" TextWrapping="Wrap" Foreground="{StaticResource TextPrimaryBrush}"
                        AutomationProperties.Name="状态提示" AutomationProperties.LiveSetting="Polite"/>
             <TextBlock Text="取消或暂停会保留续传记录（目标旁的 .dltmp / .dltask.json），重新添加同一地址可继续；关闭程序同样保留。"

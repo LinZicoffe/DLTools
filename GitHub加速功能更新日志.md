@@ -21,7 +21,7 @@
 | B | GitHub 解析与两阶段稳态测速服务：API 镜像取 repo/Release 信息、64KB 探活 + 前 10 稳态测速、尺寸多数表决、校验值来源优先级（用户手填 > API 原生 asset.digest > SHA256SUMS.txt）、跨平台资产优选 Windows x64、含凭据 URL 拒走代理、候选地址首跳前的公网校验（须兼容 fake-IP DNS 环境，并处理既有 DownloadUrlGuard 的 IdnHost 差异），产出排序后的 DownloadOptions，含单元测试 | Services/Downloads/GitHubAccelService.cs、DownloadUrlGuard.cs（EnsureManifestUrl）；tests/DLTools.Tests/GitHubAccelServiceTests.cs、DownloadUrlGuardTests.cs | 已完成 |
 | C | 下载页接线：GitHub 链接自动识别、加速开关、后台线程解析/测速与进度提示、异步入队；异常契约（ArgumentException 与终态 DownloadTransportException 同时捕获）；B 审查遗留小修（直连 404 文案、tag 归属校验、在线节点截断、SHA256SUMS 直连优先、尺寸补全与 DNS 预算用例）；文件名保留名/TrimEnd(')') 兜底；构建/测试/UI 验证；README 与 docs 记录（含 MIT 来源与版权声明） | ViewModels/DownloadViewModel.cs（AddDownload、StartGitHubDownload、ResolveGitHubAsync、CreateGitHubAccel）、Pages/DownloadPage.xaml、GitHubAccelService.cs、GitHubMirrorPool.cs、GitHubUrlParser.cs、README.md、THIRD-PARTY-NOTICES.md；tests/DLTools.Tests/DownloadViewModelTests.cs、DownloadPageScreenshotTests.cs、DownloadGitHubIntegrationTests.cs；docs/images/download-github-accel-*.png | 已完成 |
 | R1 | 最终综合审查建议返工：文件名 URL 解码（含空格/非 ASCII 的附件不再落盘为 %20 且不丢校验值）；源码 zip 分支名校验（拒绝路径穿越与查询/片段字符并复核路径前缀）；SHA256SUMS 抓取改用通过准入与公网校验的节点；http 的 GitHub 链接不走加速 | Services/Downloads/GitHubUrlParser.cs（SanitizeFileName、Parse）、GitHubAccelService.cs（BuildSourceZipUrl、FetchChecksumFileAsync）；tests/DLTools.Tests/GitHubUrlParserTests.cs、GitHubAccelServiceTests.cs | 已完成 |
-| R2 | 下载页滚动回归修复（用户测试发现）：展开"从镜像清单导入"或"下载设置"后页面无法向下滚动。根因是下载页从未有滚动容器（BasePage 只是 Page，其他页面均有 ScrollViewer），新增的 GitHub 开关与提示让原本临界的高度更易溢出。表单区（新建下载 + 两个折叠区）包进 ScrollViewer，最大高度经 FormAreaMaxHeightConverter 随页面可用高度变化：折叠态完整显示不滚动，展开后在区域内滚动；标题/下载任务列表/底部提示保持固定。UI 冒烟新增折叠态与展开态用例（1280×800 与 1000×700），截图测试基座改为共用常驻 STA 线程 | Pages/DownloadPage.xaml、Controls/FormAreaMaxHeightConverter.cs；tests/DLTools.Tests/DownloadPageScreenshotTests.cs、FormAreaMaxHeightConverterTests.cs；docs/images/download-form-collapsed-1280.png、download-expanders-*.png | 待审查 |
+| R2 | 下载页滚动回归修复（用户测试发现）：展开"从镜像清单导入"或"下载设置"后页面无法向下滚动。根因是下载页从未有滚动容器（BasePage 只是 Page，其他页面均有 ScrollViewer），新增的 GitHub 开关与提示让原本临界的高度更易溢出。表单区（新建下载 + 两个折叠区）包进 ScrollViewer，最大高度经 FormAreaMaxHeightConverter 按页面可用高度（DownloadPage.ViewportHeight，跟踪承载页面的 Frame）扣除标题与底部提示的实际高度、任务列表最小高度与边距后得出：折叠态完整显示不滚动，展开后或底部状态文字变长时在区域内滚动；标题/下载任务列表/底部提示保持固定。UI 冒烟覆盖折叠态、长底部与展开态（1280×800 与 1000×700），截图测试基座改为共用常驻 STA 线程 | Pages/DownloadPage.xaml、DownloadPage.xaml.cs、Controls/FormAreaMaxHeightConverter.cs；tests/DLTools.Tests/DownloadPageScreenshotTests.cs、FormAreaMaxHeightConverterTests.cs；docs/images/download-form-collapsed-1280.png、download-long-status-*.png、download-expanders-*.png | 待审查 |
 
 ## 已知风险
 
@@ -49,6 +49,7 @@
 22. 解析中截图 download-github-accel-resolving-1280.png 由 UI 冒烟测试手工置位，输入框仍显示链接，与真实流程"立即清空"不符，仅证据口径问题。
 23. 全量套件并行负载高时，DownloadViewModelTests.AddDownload_GitHubReleasePage_ResolvesAndEnqueuesWithChecksum 偶发失败 1 次（未捕获错误信息，同批次 IpPurityRunnerTests 抖动也集中出现）；该用例单跑约 150ms 通过，后续全量复跑全绿，暂按负载抖动留档。
 24. 下载页表单区改为"折叠态完整、展开后滚动"后，默认 1280×800 窗口下下载任务列表的高度由占满剩余变为约 145 像素（约两行，列表自身可滚动）——这是 GitHub 开关与提示使表单变高后的取舍；大窗口下任务列表仍有 250 像素以上。
+25. 表单区高度下限 160：最小窗口（1000×700）下若底部状态文字长到把剩余空间压过该下限，底部提示仍会被顶出窗口（病态情况，清空状态文字后恢复）；600 字状态的用例在两种窗口尺寸下均不越界。
 
 ## 其他
 
@@ -71,6 +72,7 @@
 17. 最终综合审查（合并需求/架构/风险测试，2026-12-17）通过，无阻塞；其 4 条非阻塞建议作为 R1 返工处理：文件名 URL 解码、源码 zip 分支名校验、校验文件抓取改用安全节点、http 的 GitHub 链接不走加速。未采纳项：解析器支持的"owner/repo 简写、整句文本提取"从下载页 UI 不可达（AddDownload 先对整串做 http/https 校验），README 未声称支持，保留为服务层能力；tag 比对大小写与回填条件同"其他"15，未实施。
 18. R1 审查通过后的建议（非阻塞，未实施）：为"私网节点不收 SHA256SUMS 请求"补专属用例（现有校验文件用例传空节点列表，未触达该路径，Reviewer 实测行为正确）；http 链接用例补 Kind 与 FileName 断言；BuildSourceZipUrl 补 "..%2F..%2Fother" 用例，并修正 /tree/ 含编码斜杠的分支被拒时的文案（GitHub 不产出此类链接）；分支名追加控制字符拒绝（"main\nx" 现可通过，最终 404 无危害）；SanitizeFileName 词干加 TrimEnd(' ')（"CON%20.txt" 解码为 "CON .txt" 未命中保留设备名，目前靠引擎的文件名兜底落盘为 "_CON .txt"）。风险 11/16 的最坏耗时未计入校验文件抓取前的第二次 DNS 轮（最多再 10 秒）。
 19. R2 第 1 轮审查不通过后的修复（随 R2 提交，第 2 轮复审确认）：首版用 `*`:`2*` 行配比，默认窗口下折叠态表单区仅约 180 像素、新建下载卡片被截断（GitHub 开关与折叠区标题须滚动才可见）而空任务列表占约 370 像素——改为表单区按内容定高、最大高度经转换器随页面可用高度变化（预留 280、下限 240），任务列表行最小高度 160 → 120；UI 用例补折叠态"不出现滚动条且 GitHub 开关可见"断言、底部提示不越界断言与 try/finally；修正 using 同行与内层缩进；重跑覆盖的 GitHub 加速截图一并提交。
+20. R2 第 2 轮复审通过后采纳的修复（随 R2 提交，第 3 轮复审确认）：第 2 轮指出固定预留值在底部状态文字很长（5 行以上）时会把底部提示顶出窗口——改为 MultiBinding 按标题与底部提示的实际高度扣除；实现中发现可用高度不能取页面根（内容溢出时页面根会被排得比视口更高），而 `RelativeSource AncestorType=Frame` 在"页面实例由 ViewModel 缓存、后挂入 Frame"的场景下解析失败（子绑定状态 PathError），故由 DownloadPage 的 code-behind 在加载后沿视觉树找到 Frame 并暴露 ViewportHeight 依赖属性，绑定改用 ElementName；边距预留补上标题的 18 像素外边距与 6 像素边框裕量（共 48）；表单区下限由 240 降为 160，使最小窗口下长状态文字也不把底部顶出窗口；截图前等待 Expander 动画完成；转换器注释改为与实测一致；1000×700 折叠态补不越界断言。
 
 ---
 
