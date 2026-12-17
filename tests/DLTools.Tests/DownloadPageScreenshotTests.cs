@@ -104,6 +104,8 @@ public class DownloadPageScreenshotTests
                 Assert.Equal(2, expanders.Count);                        // 清单导入 + 下载设置
                 var formScroll = FindDescendant<ScrollViewer>(page);
                 Assert.NotNull(formScroll);
+                formScroll!.ScrollToTop();                               // 上一尺寸滚到底的偏移不带进本轮
+                await LayoutAsync(window);
 
                 // 折叠态：任务列表与底部提示不越界；默认窗口下整张新建下载卡片（含 GitHub 开关与两个折叠区标题）直接可见、不需要滚动
                 AssertWithinWindow(page, "PageFooter", window, $"{width}x{height} 折叠态底部提示");
@@ -155,16 +157,43 @@ public class DownloadPageScreenshotTests
         }
     }
 
+    /// <summary>断言元素底边落在页面实际可见区域内。只比窗口高度测不到页面根网格的裁切（R2 的漏检）；
+    /// 也不能比页面根底边：内容溢出时页面根按期望尺寸排布（ActualHeight 变大、底边伸进自身下外边距），
+    /// 超出布局槽的部分被裁掉。可见底边取"页面底边 − 页面根下外边距"、承载 Frame 与窗口三者底边的最小值。</summary>
     private static void AssertWithinWindow(FrameworkElement root, string elementName, Window window, string hint)
     {
         var element = root.FindName(elementName) as FrameworkElement;
         Assert.NotNull(element);
-        var bottom = element!.TransformToAncestor(window).Transform(new Point(0, element.ActualHeight)).Y;
-        Assert.True(bottom <= window.ActualHeight, $"{hint} 底部({bottom:0})应不超过窗口高度({window.ActualHeight:0})");
+        var bottom = BottomOf(element!, window);
+        var visible = VisibleBottom(root, window);
+        Assert.True(bottom <= visible + 0.5, $"{hint} 底部({bottom:0.#})应不超过页面可见底边({visible:0.#})");
     }
 
     private static bool BottomWithin(FrameworkElement element, Window window) =>
-        element.TransformToAncestor(window).Transform(new Point(0, element.ActualHeight)).Y <= window.ActualHeight;
+        BottomOf(element, window) <= VisibleBottom(element, window) + 0.5;
+
+    private static double BottomOf(FrameworkElement element, Window window) =>
+        element.TransformToAncestor(window).Transform(new Point(0, element.ActualHeight)).Y;
+
+    private static double VisibleBottom(DependencyObject inside, Window window)
+    {
+        var visible = window.ActualHeight;
+        for (var node = inside; node is not null; node = VisualTreeHelper.GetParent(node))
+        {
+            if (node is DownloadPage page)
+            {
+                var pageRoot = page.FindName("PageRoot") as FrameworkElement;
+                Assert.NotNull(pageRoot);                              // 改名后静默退回比 Frame 底边会再次测不到裁切
+                visible = Math.Min(visible, BottomOf(page, window) - pageRoot!.Margin.Bottom);
+            }
+            if (node is Frame frame)
+            {
+                visible = Math.Min(visible, BottomOf(frame, window));
+                break;
+            }
+        }
+        return visible;
+    }
 
     /// <summary>Application 只创建一次，且必须在本类共用的 STA 线程上创建（OnStaAsync 保证调用线程）。</summary>
     private static void EnsureApp()

@@ -8,6 +8,7 @@
     <local:BasePage.Resources>
         <controls:FormAreaMaxHeightConverter x:Key="FormAreaMaxHeight"/>
     </local:BasePage.Resources>
+    <!-- 页面根上下外边距、标题下边距、表单区下边距与任务列表行 MinHeight 计入 FormAreaMaxHeightConverter 的预留，改动需同步 -->
     <Grid x:Name="PageRoot" Background="{StaticResource PageBgBrush}" Margin="22,18">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>

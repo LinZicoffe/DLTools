@@ -11,8 +11,9 @@ public sealed class FormAreaMaxHeightConverter : IMultiValueConverter
 {
     /// <summary>下载任务列表的最小高度（与 DownloadPage.xaml 中该行的 MinHeight 保持一致）。</summary>
     public double TaskListMinHeight { get; set; } = 120;
-    /// <summary>各块的外边距与少量布局裕量（ActualHeight 不含外边距）：标题下 18 + 表单区下 10 + 任务列表下 14 + 边框裕量 6。</summary>
-    public double MarginAllowance { get; set; } = 48;
+    /// <summary>ActualHeight 不含的外边距：页面根上下各 18 + 标题下 18 + 表单区下 10。
+    /// 任务列表的下边距 14 落在该行内，已由行的 MinHeight 覆盖，不再重复扣除。</summary>
+    public double MarginAllowance { get; set; } = 64;
     /// <summary>表单区高度下限：最小窗口且底部提示很长时表单区缩到这里为止（仍可滚动操作）；
     /// 底部再长页面会溢出（病态情况，清空状态文字后恢复）。</summary>
     public double MinHeight { get; set; } = 160;

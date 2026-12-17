@@ -21,7 +21,8 @@
 | B | GitHub 解析与两阶段稳态测速服务：API 镜像取 repo/Release 信息、64KB 探活 + 前 10 稳态测速、尺寸多数表决、校验值来源优先级（用户手填 > API 原生 asset.digest > SHA256SUMS.txt）、跨平台资产优选 Windows x64、含凭据 URL 拒走代理、候选地址首跳前的公网校验（须兼容 fake-IP DNS 环境，并处理既有 DownloadUrlGuard 的 IdnHost 差异），产出排序后的 DownloadOptions，含单元测试 | Services/Downloads/GitHubAccelService.cs、DownloadUrlGuard.cs（EnsureManifestUrl）；tests/DLTools.Tests/GitHubAccelServiceTests.cs、DownloadUrlGuardTests.cs | 已完成 |
 | C | 下载页接线：GitHub 链接自动识别、加速开关、后台线程解析/测速与进度提示、异步入队；异常契约（ArgumentException 与终态 DownloadTransportException 同时捕获）；B 审查遗留小修（直连 404 文案、tag 归属校验、在线节点截断、SHA256SUMS 直连优先、尺寸补全与 DNS 预算用例）；文件名保留名/TrimEnd(')') 兜底；构建/测试/UI 验证；README 与 docs 记录（含 MIT 来源与版权声明） | ViewModels/DownloadViewModel.cs（AddDownload、StartGitHubDownload、ResolveGitHubAsync、CreateGitHubAccel）、Pages/DownloadPage.xaml、GitHubAccelService.cs、GitHubMirrorPool.cs、GitHubUrlParser.cs、README.md、THIRD-PARTY-NOTICES.md；tests/DLTools.Tests/DownloadViewModelTests.cs、DownloadPageScreenshotTests.cs、DownloadGitHubIntegrationTests.cs；docs/images/download-github-accel-*.png | 已完成 |
 | R1 | 最终综合审查建议返工：文件名 URL 解码（含空格/非 ASCII 的附件不再落盘为 %20 且不丢校验值）；源码 zip 分支名校验（拒绝路径穿越与查询/片段字符并复核路径前缀）；SHA256SUMS 抓取改用通过准入与公网校验的节点；http 的 GitHub 链接不走加速 | Services/Downloads/GitHubUrlParser.cs（SanitizeFileName、Parse）、GitHubAccelService.cs（BuildSourceZipUrl、FetchChecksumFileAsync）；tests/DLTools.Tests/GitHubUrlParserTests.cs、GitHubAccelServiceTests.cs | 已完成 |
-| R2 | 下载页滚动回归修复（用户测试发现）：展开"从镜像清单导入"或"下载设置"后页面无法向下滚动。根因是下载页从未有滚动容器（BasePage 只是 Page，其他页面均有 ScrollViewer），新增的 GitHub 开关与提示让原本临界的高度更易溢出。表单区（新建下载 + 两个折叠区）包进 ScrollViewer，最大高度经 FormAreaMaxHeightConverter 按页面可用高度（DownloadPage.ViewportHeight，跟踪承载页面的 Frame）扣除标题与底部提示的实际高度、任务列表最小高度与边距后得出：折叠态完整显示不滚动，展开后或底部状态文字变长时在区域内滚动；标题/下载任务列表/底部提示保持固定。UI 冒烟覆盖折叠态、长底部与展开态（1280×800 与 1000×700），截图测试基座改为共用常驻 STA 线程 | Pages/DownloadPage.xaml、DownloadPage.xaml.cs、Controls/FormAreaMaxHeightConverter.cs；tests/DLTools.Tests/DownloadPageScreenshotTests.cs、FormAreaMaxHeightConverterTests.cs；docs/images/download-form-collapsed-1280.png、download-long-status-*.png、download-expanders-*.png | 阻塞 |
+| R2 | 下载页滚动回归修复（用户测试发现）：展开"从镜像清单导入"或"下载设置"后页面无法向下滚动。根因是下载页从未有滚动容器（BasePage 只是 Page，其他页面均有 ScrollViewer），新增的 GitHub 开关与提示让原本临界的高度更易溢出。表单区（新建下载 + 两个折叠区）包进 ScrollViewer，最大高度经 FormAreaMaxHeightConverter 按页面可用高度（DownloadPage.ViewportHeight，跟踪承载页面的 Frame）扣除标题与底部提示的实际高度、任务列表最小高度与边距后得出：折叠态完整显示不滚动，展开后或底部状态文字变长时在区域内滚动；标题/下载任务列表/底部提示保持固定。UI 冒烟覆盖折叠态、长底部与展开态（1280×800 与 1000×700），截图测试基座改为共用常驻 STA 线程 | Pages/DownloadPage.xaml、DownloadPage.xaml.cs、Controls/FormAreaMaxHeightConverter.cs；tests/DLTools.Tests/DownloadPageScreenshotTests.cs、FormAreaMaxHeightConverterTests.cs；docs/images/download-form-collapsed-1280.png、download-long-status-*.png、download-expanders-*.png | 已完成 |
+| R3 | MIT 许可随发布产物附带（"其他"16 闭环）：THIRD-PARTY-NOTICES.md 声明为主程序的内容文件，复制到构建与发布输出（普通与单文件发布均在 exe 旁），只要安装包打包整个发布目录即附带；补回归用例防配置被删（增量构建不清旧文件，需干净构建才报错） | 烧录上位机程序/DL小工具.csproj；tests/DLTools.Tests/ThirdPartyNoticesTests.cs；README.md | 待审查 |
 
 ## 已知风险
 
@@ -51,6 +52,7 @@
 24. 下载页表单区改为"折叠态完整、展开后滚动"后，默认 1280×800 窗口下下载任务列表的高度由占满剩余变为约 145 像素（约两行，列表自身可滚动）——这是 GitHub 开关与提示使表单变高后的取舍；大窗口下任务列表仍有 250 像素以上。
 25. 表单区高度下限 160：最小窗口（1000×700）下若底部状态文字长到把剩余空间压过该下限，底部提示仍会被顶出窗口（病态情况，清空状态文字后恢复）；600 字状态的用例在两种窗口尺寸下均不越界。
 26. 待办 R2 单步审查 3 轮超限（2026-12-17）：第 1 轮"折叠态表单被截断"与第 2 轮"固定预留致长状态溢出"均已修复；第 3 轮阻塞为边距预留少扣 16 像素——未计页面根的上下外边距 36，而任务列表下边距 14 已含在行最小高度内属重复扣除，表单区触及上限（展开折叠区或状态文字变长）时内容比网格高 16 像素，底部提示行被裁掉；现有用例只断言底部不超过窗口高度，测不到该裁切。用户裁决：暂停 R2，保持阻塞，先验收其他部分；恢复时按 Reviewer 修法修复（边距预留 48 → 64，断言改为与页面网格底边比较），审查轮数重新计数。
+    恢复（2026-12-17，用户要求完成交接遗留项，R2 转回进行中、轮数重新计数）：边距预留改为 64。实测发现"与页面网格底边比较"同样测不出裁切——表单区触顶时页面根按期望尺寸排布（ActualHeight 由 705.6 变为 721.6，底边伸进自身 18 像素下外边距），超出布局槽的部分被 WPF 按布局槽裁掉，而元素底边仍在页面根 ActualHeight 之内；断言改为对照"页面底边 − 页面根下外边距"、承载 Frame 与窗口三者的最小值。临时把预留改回 48 时新断言报"底部(798)应不超过页面可见底边(782)"，恢复 64 后通过。另按第 3 轮建议每轮尺寸切换后先 ScrollToTop，转换器用例改用实测数值（742/58/42 → 458）并补"触顶时各行加外边距恰等于可用高度"的算式用例。
 
 ## 其他
 
@@ -78,6 +80,36 @@
 ---
 
 ## 更新记录
+
+### 2026年12月17日（更新6）
+
+**更新内容**
+
+解除待办 R2 阻塞（用户要求完成交接遗留项）：下载页表单区触顶时底部提示行被裁 16 像素的问题已修复。
+
+- FormAreaMaxHeightConverter 边距预留 48 → 64（页面根上下 36 + 标题下 18 + 表单区下 10；任务列表下边距在行内，不再重复扣除）。
+- 界面用例的不越界断言改为对照页面实际可见底边（页面底边 − 页面根下外边距、Frame、窗口三者取小）：只比窗口或页面根底边都测不出布局槽裁切，详见"已知风险"第 26 条的恢复记录；临时改回 48 时新断言失败，恢复 64 后通过。
+- 每轮尺寸切换后先 ScrollToTop；转换器用例改用实测数值并补算式用例；DownloadPage.xaml 注明外边距改动需同步预留。
+
+**修改位置**
+
+烧录上位机程序/Controls/FormAreaMaxHeightConverter.cs、Pages/DownloadPage.xaml；tests/DLTools.Tests/FormAreaMaxHeightConverterTests.cs、DownloadPageScreenshotTests.cs；docs/images/download-*.png
+
+**对应待办**
+
+R2
+
+**审查结果**
+
+恢复后第 1 轮独立审查通过，无阻塞。采纳建议：PageRoot 找不到时断言失败（防改名后检测静默失效）、XAML 外边距旁注明同步要求。未采纳：触顶零余量在分数 DPI 下理论上可能有亚像素截边，现场 125%/150% 缩放若观察到再加 1–2 像素裕量。
+
+**验证**
+
+Release 构建 0 警告 0 错误；门控界面用例（DLTOOLS_DOWNLOAD_UI=1）与转换器用例 9/9 通过；截图中折叠、展开、长状态三种情况底部提示行均完整可见。
+
+**Git 提交**
+
+fix(R2): 修正下载页表单区边距预留并让界面用例测出布局裁切
 
 ### 2026年12月17日（更新5）
 

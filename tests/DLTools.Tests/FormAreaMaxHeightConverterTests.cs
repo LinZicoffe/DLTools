@@ -11,15 +11,15 @@ public class FormAreaMaxHeightConverterTests
     [Fact]
     public void Convert_DeductsHeaderFooterTaskListAndMargins()
     {
-        // 默认窗口：页面可用 706，标题 80，底部提示 50 → 表单区上限 408，折叠态表单（约 405）完整显示
-        Assert.Equal(408d, Convert(706d, 80d, 50d));
+        // 默认 1280×800 窗口实测：页面可用 742，标题 58，底部提示 42 → 表单区上限 458，折叠态表单（约 421）完整显示
+        Assert.Equal(458d, Convert(742d, 58d, 42d));
     }
 
     [Fact]
     public void Convert_LongFooterStatus_ShrinksFormAreaInsteadOfOverflowing()
     {
         // 底部状态文字变长（多行）：上限随底部实际高度缩小，页面不溢出
-        Assert.Equal(328d, Convert(706d, 80d, 130d));
+        Assert.Equal(378d, Convert(742d, 58d, 122d));
     }
 
     [Theory]
@@ -32,7 +32,16 @@ public class FormAreaMaxHeightConverterTests
     [Fact]
     public void Convert_MissingOrNonNumericInputs_TreatedAsZero()
     {
-        Assert.Equal(538d, Convert(706d));                       // 缺少标题/底部：按 0 扣除，仅扣任务列表与边距
-        Assert.Equal(538d, Convert(706d, "x", null!));
+        Assert.Equal(558d, Convert(742d));                       // 缺少标题/底部：按 0 扣除，仅扣任务列表与边距
+        Assert.Equal(558d, Convert(742d, "x", null!));
+    }
+
+    [Fact]
+    public void Convert_FormAtMaxHeight_PageContentFitsViewportExactly()
+    {
+        // 表单区顶到上限时，页面各行与外边距之和恰好等于可用高度：页面根上下 36 + 标题(含下边距 18) + 表单(含下边距 10) + 任务列表行最小 120 + 底部
+        const double viewport = 742, header = 58, footer = 42;
+        var form = Convert(viewport, header, footer);
+        Assert.Equal(viewport, 36 + header + 18 + form + 10 + 120 + footer);
     }
 }
