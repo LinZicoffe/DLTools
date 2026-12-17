@@ -42,6 +42,11 @@
     <None Update="Resources\i18n\*.json">
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
     </None>
+    <!-- 第三方 MIT 许可声明：MIT 要求随二进制副本附带，复制到构建与发布输出，安装包打包发布目录即可带上 -->
+    <None Include="..\THIRD-PARTY-NOTICES.md" Link="THIRD-PARTY-NOTICES.md">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </None>
   </ItemGroup>
 
 </Project>

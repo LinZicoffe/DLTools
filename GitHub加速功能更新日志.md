@@ -22,7 +22,7 @@
 | C | 下载页接线：GitHub 链接自动识别、加速开关、后台线程解析/测速与进度提示、异步入队；异常契约（ArgumentException 与终态 DownloadTransportException 同时捕获）；B 审查遗留小修（直连 404 文案、tag 归属校验、在线节点截断、SHA256SUMS 直连优先、尺寸补全与 DNS 预算用例）；文件名保留名/TrimEnd(')') 兜底；构建/测试/UI 验证；README 与 docs 记录（含 MIT 来源与版权声明） | ViewModels/DownloadViewModel.cs（AddDownload、StartGitHubDownload、ResolveGitHubAsync、CreateGitHubAccel）、Pages/DownloadPage.xaml、GitHubAccelService.cs、GitHubMirrorPool.cs、GitHubUrlParser.cs、README.md、THIRD-PARTY-NOTICES.md；tests/DLTools.Tests/DownloadViewModelTests.cs、DownloadPageScreenshotTests.cs、DownloadGitHubIntegrationTests.cs；docs/images/download-github-accel-*.png | 已完成 |
 | R1 | 最终综合审查建议返工：文件名 URL 解码（含空格/非 ASCII 的附件不再落盘为 %20 且不丢校验值）；源码 zip 分支名校验（拒绝路径穿越与查询/片段字符并复核路径前缀）；SHA256SUMS 抓取改用通过准入与公网校验的节点；http 的 GitHub 链接不走加速 | Services/Downloads/GitHubUrlParser.cs（SanitizeFileName、Parse）、GitHubAccelService.cs（BuildSourceZipUrl、FetchChecksumFileAsync）；tests/DLTools.Tests/GitHubUrlParserTests.cs、GitHubAccelServiceTests.cs | 已完成 |
 | R2 | 下载页滚动回归修复（用户测试发现）：展开"从镜像清单导入"或"下载设置"后页面无法向下滚动。根因是下载页从未有滚动容器（BasePage 只是 Page，其他页面均有 ScrollViewer），新增的 GitHub 开关与提示让原本临界的高度更易溢出。表单区（新建下载 + 两个折叠区）包进 ScrollViewer，最大高度经 FormAreaMaxHeightConverter 按页面可用高度（DownloadPage.ViewportHeight，跟踪承载页面的 Frame）扣除标题与底部提示的实际高度、任务列表最小高度与边距后得出：折叠态完整显示不滚动，展开后或底部状态文字变长时在区域内滚动；标题/下载任务列表/底部提示保持固定。UI 冒烟覆盖折叠态、长底部与展开态（1280×800 与 1000×700），截图测试基座改为共用常驻 STA 线程 | Pages/DownloadPage.xaml、DownloadPage.xaml.cs、Controls/FormAreaMaxHeightConverter.cs；tests/DLTools.Tests/DownloadPageScreenshotTests.cs、FormAreaMaxHeightConverterTests.cs；docs/images/download-form-collapsed-1280.png、download-long-status-*.png、download-expanders-*.png | 已完成 |
-| R3 | MIT 许可随发布产物附带（"其他"16 闭环）：THIRD-PARTY-NOTICES.md 声明为主程序的内容文件，复制到构建与发布输出（普通与单文件发布均在 exe 旁），只要安装包打包整个发布目录即附带；补回归用例防配置被删（增量构建不清旧文件，需干净构建才报错） | 烧录上位机程序/DL小工具.csproj；tests/DLTools.Tests/ThirdPartyNoticesTests.cs；README.md | 待审查 |
+| R3 | MIT 许可随发布产物附带（"其他"16 闭环）：THIRD-PARTY-NOTICES.md 声明为主程序的内容文件，复制到构建与发布输出（普通与单文件发布均在 exe 旁），只要安装包打包整个发布目录即附带；补回归用例防配置被删（增量构建不清旧文件，需干净构建才报错） | 烧录上位机程序/DL小工具.csproj；tests/DLTools.Tests/ThirdPartyNoticesTests.cs；README.md | 已完成 |
 
 ## 已知风险
 
@@ -80,6 +80,36 @@
 ---
 
 ## 更新记录
+
+### 2026年12月17日（更新7）
+
+**更新内容**
+
+新增并完成待办 R3：MIT 许可随发布产物附带（"其他"16 闭环）。回填待办 R2 提交哈希 1a3cc72。
+
+- THIRD-PARTY-NOTICES.md 声明为主程序内容文件，复制到构建与发布输出；普通发布与单文件发布均放在 exe 旁（不打进单文件包）。仓库内没有本程序自己的 .iss，只要安装包打包整个发布目录即附带。
+- 新增 ThirdPartyNoticesTests 断言输出目录含完整 MIT 文本。
+- README 验证表数字更新为 R2 收尾后的结果，补 2026-12-17 更新日志；交接文档同步当前状态。
+
+**修改位置**
+
+烧录上位机程序/DL小工具.csproj；tests/DLTools.Tests/ThirdPartyNoticesTests.cs；README.md；docs/GitHub加速功能交接文档.md
+
+**对应待办**
+
+R3
+
+**审查结果**
+
+第 1 轮独立审查通过，无阻塞；审查员实测依赖框架发布与 self-contained 单文件发布均在根目录产出许可文件。采纳建议：措辞补上"打包整个发布目录"的前提。未采纳：回归用例防不住本地增量构建（干净构建/CI 可拦截，已在待办描述注明）；Visible="false" 属偏好。
+
+**验证**
+
+Release 构建 0 警告 0 错误；全量默认套件 812 例中 765 通过/46 跳过/1 失败，失败为既有 IpPurityRunnerTests 并行抖动（单跑 3/3 通过；审查员 4 次全量中 2 次全绿 766/46/0）。
+
+**Git 提交**
+
+feat(R3): 第三方 MIT 许可声明随构建与发布输出附带
 
 ### 2026年12月17日（更新6）
 
